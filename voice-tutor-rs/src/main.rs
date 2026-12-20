@@ -48,6 +48,7 @@ fn main() -> Result<()> {
                 return run_bench_kb(q);
             }
             "--bench-ocr" => return run_bench_ocr(),
+            "--bench-mic" => return run_bench_mic(),
             "--preview-ui" => return run_preview_ui(&args[2..]),
             "--help" | "-h" => {
                 println!(
@@ -91,8 +92,8 @@ fn main() -> Result<()> {
             .with_title("Zemax 光学助教 · voice-tutor-rs")
             .with_icon(std::sync::Arc::new(ui::build_app_icon()))
             .with_decorations(false)
-            .with_inner_size([486.0, 720.0])
-            .with_min_inner_size([410.0, 520.0])
+            .with_inner_size([512.0, 728.0])
+            .with_min_inner_size([440.0, 520.0])
             .with_position([28.0, 68.0])
             .with_always_on_top()
             .with_drag_and_drop(true),
@@ -149,8 +150,8 @@ fn run_preview_ui(extra_args: &[String]) -> Result<()> {
             .with_title("Zemax 光学助教 · Preview")
             .with_icon(std::sync::Arc::new(ui::build_app_icon()))
             .with_decorations(false)
-            .with_inner_size([496.0, 736.0])
-            .with_min_inner_size([410.0, 520.0])
+            .with_inner_size([512.0, 736.0])
+            .with_min_inner_size([440.0, 520.0])
             .with_position([120.0, 64.0])
             .with_drag_and_drop(true),
         ..Default::default()
@@ -273,6 +274,70 @@ fn run_bench_ocr() -> Result<()> {
         grab_ms,
         ocr_ms,
         lines.len()
+    );
+    Ok(())
+}
+
+fn run_bench_mic() -> Result<()> {
+    let cfg = AppConfig::load()?;
+    let devs = audio::capture::MicCapture::list_input_devices();
+    println!("INPUT_DEVICES({}): {:?}", devs.len(), devs);
+
+    let state = audio::AudioState::new(cfg.echo_guard, cfg.tts_speed);
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<f32>>(64);
+    let cap = audio::capture::MicCapture::start(&cfg.audio_in_device, state.clone(), tx)?;
+    println!(
+        "DEFAULT_MIC=\"{}\" sample_rate={}Hz vad_min_volume={} vad_confidence={}",
+        cap.device_name, cap.sample_rate, cfg.vad_min_volume, cfg.vad_confidence
+    );
+
+    let mut vad = cfg
+        .silero_vad_path()
+        .and_then(|p| audio::vad::SileroVad::load(&p, cfg.ort_dll_path().as_deref()).ok());
+
+    let rt = tokio::runtime::Runtime::new()?;
+    let (chunks, samples, min_rms, max_rms, max_vad) = rt.block_on(async {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(1600);
+        let mut pending = Vec::<f32>::new();
+        let mut chunks = 0usize;
+        let mut total_samples = 0usize;
+        let mut min_rms = f32::INFINITY;
+        let mut max_rms = 0.0f32;
+        let mut max_vad = 0.0f32;
+
+        while tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout(std::time::Duration::from_millis(250), rx.recv()).await {
+                Ok(Some(pcm)) => {
+                    chunks += 1;
+                    total_samples += pcm.len();
+                    let r = audio::rms_f32(&pcm);
+                    min_rms = min_rms.min(r);
+                    max_rms = max_rms.max(r);
+                    pending.extend_from_slice(&pcm);
+                    while pending.len() >= 512 {
+                        let frame: Vec<f32> = pending.drain(..512).collect();
+                        if let Some(ref mut v) = vad {
+                            if let Ok(p) = v.infer_chunk(&frame) {
+                                max_vad = max_vad.max(p);
+                            }
+                        }
+                    }
+                }
+                _ => break,
+            }
+        }
+        (
+            chunks,
+            total_samples,
+            if min_rms.is_finite() { min_rms } else { 0.0 },
+            max_rms,
+            max_vad,
+        )
+    });
+
+    println!(
+        "MIC_BENCH chunks={} samples_16k={} min_rms={:.5} max_rms={:.5} max_vad={:.4}",
+        chunks, samples, min_rms, max_rms, max_vad
     );
     Ok(())
 }

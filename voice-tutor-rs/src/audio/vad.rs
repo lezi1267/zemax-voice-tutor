@@ -105,9 +105,10 @@ impl SileroVad {
 pub enum VadEvent {
     SpeechStart,
     SpeechEnd(Vec<f32>),
+    SpeechCancelled,
 }
 
-/// Real-time endpointing state machine with pre-roll preservation and playback-aware Echo Guard.
+/// Real-time endpointing state machine with pre-roll preservation and adaptive acoustic Echo Guard.
 pub struct SpeechSegmenter {
     vad: SileroVad,
     min_volume: f32,
@@ -122,6 +123,10 @@ pub struct SpeechSegmenter {
     speech_buf: Vec<f32>,
     consec_speech: usize,
     consec_silence: usize,
+    /// Ignore first ~160ms of stream open pops/clicks
+    warmup_chunks: usize,
+    /// Adaptive EMA tracking actual acoustic bleed picked up by the mic while bot is speaking
+    echo_bleed_ema: f32,
 }
 
 impl SpeechSegmenter {
@@ -132,7 +137,7 @@ impl SpeechSegmenter {
             min_volume,
             confidence,
             stop_chunks,
-            start_chunks: 3, // ~96 ms of speech confirms SpeechStart (filters clicks/pops)
+            start_chunks: 2, // ~64 ms of confirmed voice triggers instant SpeechStart / barge-in
             max_speech_samples: 16000 * 25,
             pending: Vec::with_capacity(2048),
             pre_roll: VecDeque::with_capacity(12),
@@ -140,6 +145,8 @@ impl SpeechSegmenter {
             speech_buf: Vec::with_capacity(16000 * 6),
             consec_speech: 0,
             consec_silence: 0,
+            warmup_chunks: 5,
+            echo_bleed_ema: 0.0,
         }
     }
 
@@ -161,20 +168,41 @@ impl SpeechSegmenter {
         self.pending.extend_from_slice(samples);
         while self.pending.len() >= 512 {
             let chunk: Vec<f32> = self.pending.drain(..512).collect();
+            if self.warmup_chunks > 0 {
+                self.warmup_chunks -= 1;
+                continue;
+            }
+
             let rms = rms_f32(&chunk);
             let prob = self.vad.infer_chunk(&chunk).unwrap_or(0.0);
             audio_state.set_vad_prob(prob);
 
-            // Playback-aware smart Echo Guard:
-            // When the assistant is playing aloud and Echo Guard is enabled, require a noticeably
-            // stronger voice (higher confidence + RMS well above speaker bleed) to trigger barge-in.
+            // Adaptive playback-aware Echo Guard:
+            // Unlike naive `spk_rms * 0.45` (which over-estimated thresholds to 0.08..0.14 and blocked
+            // human barge-in on laptop/headset mics), we track the real acoustic bleed level reaching
+            // the microphone and cap the barge-in threshold so a human voice always cuts through cleanly.
             let bot_speaking = audio_state.bot_speaking.load(Ordering::Acquire);
             let echo_guard = audio_state.echo_guard.load(Ordering::Relaxed);
-            let spk_rms = audio_state.speaker_rms();
+
+            if bot_speaking {
+                // Only update bleed baseline on moderate frames so loud human barge-in doesn't raise it
+                if !self.in_speech && rms < 0.045 {
+                    let alpha = if self.echo_bleed_ema == 0.0 { 0.35 } else { 0.08 };
+                    self.echo_bleed_ema = self.echo_bleed_ema * (1.0 - alpha) + rms * alpha;
+                }
+            } else {
+                // Slowly decay bleed estimate when silent
+                self.echo_bleed_ema *= 0.96;
+            }
 
             let (eff_conf, eff_vol, req_start) = if bot_speaking && echo_guard {
-                let boosted_vol = (self.min_volume * 2.5).max(spk_rms * 0.45);
-                (self.confidence.max(0.86), boosted_vol, 6usize)
+                // On headphones echo_bleed_ema ≈ 0.001 -> threshold stays near min_volume * 1.5 (~0.006),
+                // enabling effortless instant barge-in even with Echo Guard ON.
+                // On open speakers, threshold adapts just above speaker bleed (~1.4x) and caps at 0.036.
+                let adaptive_vol = (self.min_volume * 1.5)
+                    .max(self.echo_bleed_ema * 1.42)
+                    .min(0.036);
+                (self.confidence.max(0.68), adaptive_vol, 3usize)
             } else {
                 (self.confidence, self.min_volume, self.start_chunks)
             };
@@ -206,7 +234,7 @@ impl SpeechSegmenter {
                 }
             } else {
                 self.speech_buf.extend_from_slice(&chunk);
-                if prob >= self.confidence * 0.7 && rms >= self.min_volume * 0.6 {
+                if prob >= self.confidence * 0.65 && rms >= self.min_volume * 0.5 {
                     self.consec_silence = 0;
                 } else {
                     self.consec_silence += 1;
@@ -220,9 +248,11 @@ impl SpeechSegmenter {
                     self.consec_speech = 0;
                     self.consec_silence = 0;
                     self.vad.reset();
-                    // Only emit utterances >= 0.35s so tiny coughs/clicks don't hit LLM
-                    if audio.len() >= 16000 * 35 / 100 {
+                    // Allow concise barge-in commands ("停", "继续", "等等") >= 0.22s
+                    if audio.len() >= 16000 * 22 / 100 {
                         events.push(VadEvent::SpeechEnd(audio));
+                    } else {
+                        events.push(VadEvent::SpeechCancelled);
                     }
                 }
             }

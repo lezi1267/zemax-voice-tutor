@@ -16,6 +16,7 @@ use tokio::sync::mpsc;
 use tracing::warn;
 
 use crate::audio::playback::AudioPlayer;
+use crate::audio::speed::{trim_edge_silence, StreamingWsola};
 use crate::audio::AudioState;
 use crate::config::{AppConfig, TtsEngine};
 use crate::latency::LatencyTracker;
@@ -127,23 +128,60 @@ impl TtsRouter {
                 break;
             }
             on_spoken(&spoken_text);
+
+            // Live speed from AudioState (user can toggle 1.0x / 1.15x / 1.25x / 1.4x on the fly!)
+            let speed = audio_state.tts_speed();
+            let mut scaler: Option<StreamingWsola> = None;
+            let mut last_sr = 24000_u32;
+
             while let Some(chunk) = pcm_rx.recv().await {
                 if audio_state.current_gen() != gen {
                     handle.abort();
                     break;
                 }
-                if !marked_audio && !chunk.samples.is_empty() {
+                if chunk.samples.is_empty() {
+                    continue;
+                }
+                last_sr = chunk.sample_rate;
+                let trimmed = trim_edge_silence(&chunk.samples, chunk.sample_rate, 30);
+                if trimmed.is_empty() {
+                    continue;
+                }
+
+                let processed = if (speed - 1.0).abs() >= 0.02 {
+                    let s = scaler.get_or_insert_with(|| StreamingWsola::new(chunk.sample_rate, speed));
+                    if s.sample_rate() != chunk.sample_rate {
+                        *s = StreamingWsola::new(chunk.sample_rate, speed);
+                    }
+                    s.push(trimmed)
+                } else {
+                    trimmed.to_vec()
+                };
+
+                if processed.is_empty() {
+                    continue;
+                }
+                if !marked_audio {
                     marked_audio = true;
                     latency.mark("first_audio");
                 }
-                let ok = player.push_pcm(&chunk.samples, chunk.sample_rate, gen).await;
+                let ok = player.push_pcm(&processed, chunk.sample_rate, gen).await;
                 if !ok {
                     handle.abort();
                     break;
                 }
                 latency.mark("playback_started");
             }
-            if audio_state.current_gen() != gen {
+
+            // Flush remaining WSOLA overlap tail at clause end
+            if audio_state.current_gen() == gen {
+                if let Some(mut s) = scaler {
+                    let tail = s.flush();
+                    if !tail.is_empty() {
+                        let _ = player.push_pcm(&tail, last_sr, gen).await;
+                    }
+                }
+            } else {
                 handle.abort();
                 break;
             }

@@ -2,6 +2,7 @@ pub mod capture;
 pub mod mimo_asr;
 pub mod optics_fix;
 pub mod playback;
+pub mod speed;
 pub mod stt;
 pub mod vad;
 
@@ -17,25 +18,36 @@ pub struct AudioState {
     pub bot_speaking: Arc<AtomicBool>,
     pub mic_muted: Arc<AtomicBool>,
     pub echo_guard: Arc<AtomicBool>,
-    /// Startup mute until greeting finishes (prevents loudspeaker self-interrupt on launch)
+    /// Legacy startup gate (default false so users can barge in immediately on greeting too)
     pub startup_mute: Arc<AtomicBool>,
     mic_rms_bits: Arc<AtomicU32>,
     speaker_rms_bits: Arc<AtomicU32>,
     vad_prob_bits: Arc<AtomicU32>,
+    tts_speed_bits: Arc<AtomicU32>,
 }
 
 impl AudioState {
-    pub fn new(echo_guard: bool) -> Self {
+    pub fn new(echo_guard: bool, tts_speed: f32) -> Self {
         Self {
             generation: Arc::new(AtomicU64::new(1)),
             bot_speaking: Arc::new(AtomicBool::new(false)),
             mic_muted: Arc::new(AtomicBool::new(false)),
             echo_guard: Arc::new(AtomicBool::new(echo_guard)),
-            startup_mute: Arc::new(AtomicBool::new(true)),
+            startup_mute: Arc::new(AtomicBool::new(false)),
             mic_rms_bits: Arc::new(AtomicU32::new(0)),
             speaker_rms_bits: Arc::new(AtomicU32::new(0)),
             vad_prob_bits: Arc::new(AtomicU32::new(0)),
+            tts_speed_bits: Arc::new(AtomicU32::new(tts_speed.clamp(0.80, 1.60).to_bits())),
         }
+    }
+
+    pub fn tts_speed(&self) -> f32 {
+        f32::from_bits(self.tts_speed_bits.load(Ordering::Relaxed)).clamp(0.80, 1.60)
+    }
+
+    pub fn set_tts_speed(&self, v: f32) {
+        self.tts_speed_bits
+            .store(v.clamp(0.80, 1.60).to_bits(), Ordering::Relaxed);
     }
 
     pub fn current_gen(&self) -> u64 {

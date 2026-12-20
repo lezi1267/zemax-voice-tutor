@@ -91,8 +91,8 @@ impl VoiceTutorApp {
         } else if bot_speaking {
             0.46 + 0.30 * (t * 4.5).sin().abs()
         } else {
-            let scaled = (mic_rms * 16.0).clamp(0.0, 1.0);
-            scaled.max(if vad_prob > 0.55 { 0.35 } else { 0.08 })
+            let scaled = (mic_rms * 28.0).clamp(0.0, 1.0).sqrt();
+            scaled.max(if vad_prob > 0.50 { 0.38 } else { 0.08 })
         };
 
         // Symmetric bell profile so center bars respond stronger like a precision audio gauge
@@ -233,6 +233,7 @@ impl eframe::App for VoiceTutorApp {
             vad_prob,
             mic_muted,
             echo_guard,
+            tts_speed,
             bot_speaking,
             latency,
             lessons_list,
@@ -255,6 +256,7 @@ impl eframe::App for VoiceTutorApp {
                 g.audio_state.vad_prob(),
                 g.audio_state.mic_muted.load(Ordering::Relaxed),
                 g.audio_state.echo_guard.load(Ordering::Relaxed),
+                g.audio_state.tts_speed(),
                 g.audio_state.bot_speaking.load(Ordering::Relaxed),
                 g.latency.clone(),
                 g.available_lessons.clone(),
@@ -278,7 +280,7 @@ impl eframe::App for VoiceTutorApp {
                 Palette::SODIUM_AMBER_TINT,
                 Palette::SODIUM_AMBER_BORDER,
             ),
-            AssistantPhase::Recognizing => (
+            AssistantPhase::Recognizing | AssistantPhase::UserSpeaking => (
                 Palette::OPTICAL_BLUE,
                 Palette::OPTICAL_BLUE_TINT,
                 Palette::OPTICAL_BLUE_BORDER,
@@ -365,6 +367,7 @@ impl eframe::App for VoiceTutorApp {
                             let glow_alpha = if matches!(
                                 phase,
                                 AssistantPhase::Listening
+                                    | AssistantPhase::UserSpeaking
                                     | AssistantPhase::Speaking
                                     | AssistantPhase::Thinking
                                     | AssistantPhase::ToolRunning(_)
@@ -538,9 +541,38 @@ impl eframe::App for VoiceTutorApp {
                                 let _ = self.cmd_tx.send(UiCommand::ToggleEchoGuard);
                             }
 
+                            // Live Speed Pill (1.0x / 1.15x / 1.25x / 1.4x)
+                            let speed_lbl = if (tts_speed * 100.0).round() as i32 % 10 == 0 {
+                                format!("{:.1}×", tts_speed)
+                            } else {
+                                format!("{:.2}×", tts_speed)
+                            };
+                            let speed_active = (tts_speed - 1.0).abs() >= 0.05;
+                            let (sp_fg, sp_bg, sp_bd) = if speed_active {
+                                (
+                                    Palette::LASER_GREEN,
+                                    Palette::LASER_GREEN_TINT,
+                                    Palette::LASER_GREEN_BORDER,
+                                )
+                            } else {
+                                (Palette::TEXT_SECONDARY, Palette::ELEVATED, Palette::BORDER)
+                            };
+                            if compact_text_pill_btn(
+                                ui,
+                                &speed_lbl,
+                                sp_fg,
+                                sp_bg,
+                                sp_bd,
+                                "点击实时切换播报语速 (1.0× / 1.15× / 1.25× / 1.4×)",
+                            )
+                            .clicked()
+                            {
+                                let _ = self.cmd_tx.send(UiCommand::CycleSpeed);
+                            }
+
                             // 7-Bar Acoustic Waveform Visualizer
                             let (viz_rect, _) =
-                                ui.allocate_exact_size(Vec2::new(40.0, 22.0), Sense::hover());
+                                ui.allocate_exact_size(Vec2::new(36.0, 22.0), Sense::hover());
                             let viz_painter = ui.painter();
                             let bar_w = 3.2;
                             let gap = 2.4;
@@ -616,7 +648,8 @@ impl eframe::App for VoiceTutorApp {
                                     parts.join(" · ")
                                 };
                                 let detail_tip = format!(
-                                    "LLM: {backend_label}\nSTT: {stt_label}\nTTS: {tts_label}\n麦克风: {mic_name}\n扬声器: {speaker_name}"
+                                    "LLM: {backend_label}\nSTT: {stt_label}\nTTS: {tts_label} ({tts_speed:.2}×)\n麦克风: {mic_name}\n扬声器: {speaker_name}\n实时麦克风电平: {:.4}",
+                                    mic_rms
                                 );
                                 egui::Frame::new()
                                     .fill(Palette::CANVAS)
@@ -1321,6 +1354,41 @@ fn window_icon_btn(
     resp.on_hover_text(tooltip)
 }
 
+fn compact_text_pill_btn(
+    ui: &mut egui::Ui,
+    label: &str,
+    fg: Color32,
+    bg: Color32,
+    border: Color32,
+    tooltip: &str,
+) -> egui::Response {
+    let font = egui::FontId::monospace(11.0);
+    let galley = ui.fonts(|f| f.layout_no_wrap(label.to_string(), font, fg));
+    let size = Vec2::new(galley.size().x + 14.0, 24.0);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+
+    let fill = if resp.hovered() { brighten(bg, 10) } else { bg };
+    let stroke_col = if resp.hovered() {
+        brighten(border, 18)
+    } else {
+        border
+    };
+
+    ui.painter().rect_filled(rect, 7.0, fill);
+    ui.painter()
+        .rect_stroke(rect, 7.0, Stroke::new(1.0_f32, stroke_col), egui::StrokeKind::Inside);
+
+    let text_pos = Pos2::new(
+        rect.center().x - galley.size().x * 0.5,
+        rect.center().y - galley.size().y * 0.5,
+    );
+    ui.painter().galley(text_pos, galley, fg);
+    resp.on_hover_text(tooltip)
+}
+
 fn pill_toggle_btn(
     ui: &mut egui::Ui,
     label: &str,
@@ -1646,7 +1714,7 @@ fn fit_text_to_width(ui: &egui::Ui, s: &str, font_size: f32, max_w: f32) -> Stri
 
 /// Build clean, leak-free sample UI state for `--preview-ui` visual inspection & showcase screenshots.
 pub fn build_preview_state(empty: bool) -> UiState {
-    let audio_state = AudioState::new(true);
+    let audio_state = AudioState::new(true, 1.20);
     audio_state.set_mic_rms(0.032);
     audio_state.set_vad_prob(0.84);
 

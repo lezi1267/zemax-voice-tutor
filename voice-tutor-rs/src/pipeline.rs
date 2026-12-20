@@ -27,6 +27,7 @@ use crate::zemax::ZemaxManager;
 pub enum AssistantPhase {
     Loading,
     Listening,
+    UserSpeaking,
     Recognizing,
     Thinking,
     ToolRunning(String),
@@ -39,6 +40,7 @@ impl AssistantPhase {
         match self {
             Self::Loading => "加载模型中…".to_string(),
             Self::Listening => "聆听中".to_string(),
+            Self::UserSpeaking => "听到你在说…".to_string(),
             Self::Recognizing => "语音识别中…".to_string(),
             Self::Thinking => "思考中…".to_string(),
             Self::ToolRunning(t) => format!("执行: {t}"),
@@ -150,8 +152,31 @@ pub enum UiCommand {
     ReconnectZemax,
     ToggleMute,
     ToggleEchoGuard,
+    CycleSpeed,
     ClearChat,
     Shutdown(tokio::sync::oneshot::Sender<()>),
+}
+
+struct AbortOnDrop(Option<tokio::task::JoinHandle<()>>);
+
+impl AbortOnDrop {
+    fn new(h: tokio::task::JoinHandle<()>) -> Self {
+        Self(Some(h))
+    }
+
+    async fn wait(mut self) {
+        if let Some(h) = self.0.take() {
+            let _ = h.await;
+        }
+    }
+}
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        if let Some(h) = self.0.take() {
+            h.abort();
+        }
+    }
 }
 
 pub struct VoiceTutorEngine {
@@ -175,7 +200,7 @@ impl VoiceTutorEngine {
         cfg: AppConfig,
         rt: &tokio::runtime::Handle,
     ) -> (Arc<Mutex<UiState>>, mpsc::UnboundedSender<UiCommand>) {
-        let audio_state = AudioState::new(cfg.echo_guard);
+        let audio_state = AudioState::new(cfg.echo_guard, cfg.tts_speed);
         let lessons = LessonManager::new(cfg.lessons_dir.clone(), cfg.progress_path.clone());
         let ui = Arc::new(Mutex::new(UiState::new(&cfg, audio_state.clone(), &lessons)));
 
@@ -238,6 +263,9 @@ impl VoiceTutorEngine {
 
     fn interrupt_current(&self, announce: bool) -> u64 {
         let new_gen = self.audio_state.bump_gen();
+        // Always clear any startup gate & speaking flag immediately so barge-in never stalls
+        self.audio_state.startup_mute.store(false, Ordering::Release);
+        self.audio_state.bot_speaking.store(false, Ordering::Release);
         if let Some(handle) = self.active_task.lock().take() {
             handle.abort();
         }
@@ -320,15 +348,16 @@ impl VoiceTutorEngine {
             });
         }
 
-        // 4. Trigger contextual greeting immediately (runs concurrently with local STT model load!)
+        // 4. Trigger short contextual greeting immediately (interruptible by voice barge-in!)
         {
             let greeting = self.lessons.greeting_prompt();
             let eng_g = self.clone();
             let gen = self.audio_state.current_gen();
             let handle = tokio::spawn(async move {
                 eng_g.clone().handle_llm_turn(&greeting, gen, true).await;
-                eng_g.audio_state.startup_mute.store(false, Ordering::Release);
-                eng_g.set_phase(AssistantPhase::Listening);
+                if eng_g.audio_state.current_gen() == gen {
+                    eng_g.set_phase(AssistantPhase::Listening);
+                }
             });
             *self.active_task.lock() = Some(handle);
         }
@@ -385,6 +414,19 @@ impl VoiceTutorEngine {
                         UiCommand::ToggleEchoGuard => {
                             let prev = self.audio_state.echo_guard.load(Ordering::Relaxed);
                             self.audio_state.echo_guard.store(!prev, Ordering::Relaxed);
+                        }
+                        UiCommand::CycleSpeed => {
+                            let cur = self.audio_state.tts_speed();
+                            let next = if cur < 1.08 {
+                                1.15
+                            } else if cur < 1.20 {
+                                1.25
+                            } else if cur < 1.33 {
+                                1.40
+                            } else {
+                                1.00
+                            };
+                            self.audio_state.set_tts_speed(next);
                         }
                         UiCommand::ClearChat => {
                             self.interrupt_current(false);
@@ -518,13 +560,20 @@ impl VoiceTutorEngine {
             for ev in events {
                 match ev {
                     VadEvent::SpeechStart => {
-                        // Instant barge-in if assistant is currently speaking or thinking!
+                        // Instant voice barge-in whenever assistant is speaking, thinking, or calling tools!
                         if self.audio_state.bot_speaking.load(Ordering::Acquire)
                             || self.active_task.lock().is_some()
                         {
+                            info!("检测到语音打断 (Barge-In), 立即切断播报");
                             self.interrupt_current(false);
                         }
+                        self.set_phase(AssistantPhase::UserSpeaking);
                         self.latency.clear_pending();
+                    }
+                    VadEvent::SpeechCancelled => {
+                        if matches!(self.ui.lock().phase, AssistantPhase::UserSpeaking) {
+                            self.set_phase(AssistantPhase::Listening);
+                        }
                     }
                     VadEvent::SpeechEnd(utterance) => {
                         self.latency.begin("voice");
@@ -694,7 +743,7 @@ impl VoiceTutorEngine {
             let latency_c = self.latency.clone();
             let ui_c = self.ui.clone();
             let state_c = self.audio_state.clone();
-            let chunker_task = tokio::spawn(async move {
+            let chunker_task = AbortOnDrop::new(tokio::spawn(async move {
                 let mut chunker = StreamingChunker::new(agg_mode);
                 let mut first = true;
                 while let Some(StreamDelta::Text(piece)) = delta_rx.recv().await {
@@ -704,7 +753,9 @@ impl VoiceTutorEngine {
                     if first {
                         first = false;
                         latency_c.mark("first_text");
-                        ui_c.lock().phase = AssistantPhase::Speaking;
+                        if state_c.current_gen() == gen {
+                            ui_c.lock().phase = AssistantPhase::Speaking;
+                        }
                     }
                     for clause in chunker.push(&piece) {
                         if clause_tx.send(clause).await.is_err() {
@@ -717,7 +768,7 @@ impl VoiceTutorEngine {
                         let _ = clause_tx.send(rest).await;
                     }
                 }
-            });
+            }));
 
             let player_opt = self.player.lock().clone();
             let tts_c = self.tts.clone();
@@ -727,7 +778,7 @@ impl VoiceTutorEngine {
             let guard_tts = self.lessons.guard.clone();
             let first_bubble = Arc::new(std::sync::atomic::AtomicBool::new(round == 0));
 
-            let speaker_task = tokio::spawn(async move {
+            let speaker_task = AbortOnDrop::new(tokio::spawn(async move {
                 if let Some(player) = player_opt {
                     let fb = first_bubble.clone();
                     tts_c
@@ -755,7 +806,7 @@ impl VoiceTutorEngine {
                         guard_tts.add_spoken(&spoken);
                     }
                 }
-            });
+            }));
 
             let tools_slice: &[Value] = if is_greeting { &[] } else { &all_tools };
             let turn_res = self
@@ -767,16 +818,16 @@ impl VoiceTutorEngine {
             let turn = match turn_res {
                 Ok(t) => t,
                 Err(e) => {
-                    chunker_task.abort();
-                    speaker_task.abort();
+                    drop(chunker_task);
+                    drop(speaker_task);
                     error!("LLM 请求失败: {}", e);
                     self.log("系统", &format!("回答失败: {e}"));
                     return;
                 }
             };
 
-            let _ = chunker_task.await;
-            let _ = speaker_task.await;
+            chunker_task.wait().await;
+            speaker_task.wait().await;
 
             if self.audio_state.current_gen() != gen {
                 return;

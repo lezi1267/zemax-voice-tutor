@@ -102,8 +102,8 @@ impl LessonManager {
         if let Some(cp) = &prog.checkpoint {
             if cp.lesson != 0 && !prog.done.contains(&cp.lesson) {
                 return format!(
-                    "打招呼,说你记得他上次进行到第{}课'{}',问他要不要从这里继续;\
-                     他说继续就调 read_lesson 后从这步的下一步直接带,不重念课件。",
+                    "极简一句话(20字内)打招呼,提上次停在第{}课'{}',问要继续吗;\
+                     他说继续就调 read_lesson 后直接给下一步。",
                     cp.lesson, cp.step
                 );
             }
@@ -111,12 +111,12 @@ impl LessonManager {
         if let Some(days) = Self::days_since_last(&prog) {
             if days >= 3.0 {
                 return format!(
-                    "打招呼,点出他隔了约{}天没来,提议先花两分钟复习上次第{}课的要点,再问他今天学什么。",
+                    "极简一句话(20字内)打招呼,说隔了{}天,问复习第{}课还是直接学新内容。",
                     days as i64, prog.current
                 );
             }
         }
-        "用一句话跟学生打招呼,问准备好上课了吗。".to_string()
+        "极简一句话(15字内)打招呼,问今天学哪课或查什么。".to_string()
     }
 
     /// List all available lessons in `../课程/` for the desktop UI quick-launcher.

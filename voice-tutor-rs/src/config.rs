@@ -3,7 +3,11 @@ use std::env;
 use std::path::{Path, PathBuf};
 
 pub const SYSTEM_PROMPT: &str = concat!(
-    "你是 Zemax OpticStudio 光学设计助教,学生是初学者,回答都会念出来。",
+    "你是 Zemax OpticStudio 光学设计语音助教,所有回答都会直接念出来。",
+    "【极简口语铁律(最高优先级)】务必简短干脆、直奔重点!绝不客套、不复述学生问题、不铺垫、不啰嗦。",
+    "日常问答与参数播报控制在 1 到 2 句话(30 到 60 字以内),只报核心数值和结论;",
+    "操作课与实验课每次只给 1 个动作(25 字以内);问原理最多 2 句讲清核心;",
+    "只有学生明确说'详细讲/展开说'或上 101~105 理论课时才多说。",
     "带课铁律(防循环):一节课的课件只在学生说'开始第N课'时取一次;",
     "之后每轮从对话记录判断学生做到第几步,直接给下一步,",
     "永远不重复已经给过的步骤、不重新念课件、不说'我们开始第N课'。",
@@ -70,7 +74,7 @@ pub const SYSTEM_PROMPT: &str = concat!(
     "查不到就用自己的知识答,但要说'这个讲义里没细讲'。",
     "【讲操作步骤时带一句原理】每次给操作步骤,用半句话点出背后的理论(如'孔径改 10 是因为球差按孔径三次方涨'),",
     "不要只报'填几改几'。学生抱怨听不懂理论时,直接告诉他:说'开始第101课'先补理论课。",
-    "说话长度:理论课可以讲完整节(学生要的是听懂),操作课和实验课一次只给一步。",
+    "说话长度:日常问答和参数核对极简直给(30~60字,1~2句),操作和实验课每次仅 1 步(25字内);仅理论课或学生要求展开时详讲。",
     "绝不要输出 markdown:#、##、星号、破折号列表、代码围栏都不要,直接说人话。",
     "课件里的小标题请改写成口语(如'先说第一点'),不要把标题原样抄出来。",
     "用纯文本,不用 emoji。没把握的才承认不确定,别编。"
@@ -144,6 +148,7 @@ pub struct AppConfig {
     // TTS
     pub tts_engine: TtsEngine,
     pub tts_aggregation: TtsAggregation,
+    pub tts_speed: f32,
     pub minimax_api_key: String,
     pub minimax_base_url: String,
     pub minimax_model: String,
@@ -344,25 +349,26 @@ impl AppConfig {
             mimo_tts_voice: env_str("MIMO_TTS_VOICE", "冰糖"),
             mimo_tts_style: env_str(
                 "MIMO_TTS_STYLE",
-                "声音清亮温柔、自然口语化，像耐心的光学设计助教在面对面讲课，语速适中。",
+                "语速稍快、干脆利落、口语自然，像高效的一对一光学助教在直接对话，不要拖腔或多余停顿。",
             ),
 
             tts_engine,
             tts_aggregation,
+            tts_speed: env_f32("TTS_SPEED", 1.20).clamp(0.80, 1.60),
             minimax_api_key,
             minimax_base_url: env_str("MINIMAX_BASE_URL", "https://api.minimax.cn/v1/t2a_v2"),
             minimax_model: env_str("MINIMAX_MODEL", "speech-2.8-turbo"),
             minimax_voice: env_str("MINIMAX_VOICE", "Chinese (Mandarin)_Soft_Girl"),
-            minimax_speed: env_f32("MINIMAX_SPEED", 1.0),
+            minimax_speed: env_f32("MINIMAX_SPEED", 1.15),
             minimax_group_id: env_str("MINIMAX_GROUP_ID", ""),
             edge_voice: env_str("EDGE_VOICE", "zh-CN-XiaoyiNeural"),
-            voice_speed: env_f32("VOICE_SPEED", 0.85),
+            voice_speed: env_f32("VOICE_SPEED", 1.15),
 
             stt_engine,
             audio_in_device: env_str("AUDIO_IN_DEVICE", ""),
             audio_out_device: env_str("AUDIO_OUT_DEVICE", ""),
-            vad_min_volume: env_f32("VAD_MIN_VOLUME", 0.012),
-            vad_confidence: env_f32("VAD_CONFIDENCE", 0.65),
+            vad_min_volume: env_f32("VAD_MIN_VOLUME", 0.004),
+            vad_confidence: env_f32("VAD_CONFIDENCE", 0.55),
             vad_stop_secs: env_f32("VAD_STOP_SECS", 0.25),
             echo_guard: env_str("ECHO_GUARD", "1") != "0",
             stt_language: env_str("STT_LANGUAGE", "zh"),
