@@ -1,6 +1,6 @@
 [package]
 name = "voice-tutor-rs"
-version = "0.2.2"
+version = "0.2.3"
 edition = "2021"
 description = "Full-duplex Zemax OpticStudio AI Voice Tutor rewritten in Rust"
 
@@ -54,6 +54,7 @@ windows = { version = "0.58", features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_System_Com",
+    "Win32_System_Console",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_LibraryLoader",
     "Win32_System_Threading",

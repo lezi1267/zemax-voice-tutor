@@ -4,6 +4,7 @@
 *.exe
 *.dll
 *.pdb
+*.log
 
 # Models & audio artifacts (keep GitHub repo lightweight)
 /models/

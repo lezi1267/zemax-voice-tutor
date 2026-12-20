@@ -49,7 +49,43 @@ impl ConversationContext {
         }
     }
 
+    /// Ensure valid OpenAI/DeepSeek message role alternation before appending a new user message.
+    /// When voice barge-in aborts a turn mid-tool-call or mid-speech after tool execution,
+    /// dangling `assistant(tool_calls)` or `tool` messages would otherwise trigger HTTP 400.
+    pub fn sanitize_before_user_turn(&mut self) {
+        let Some(last) = self.messages.last().cloned() else {
+            return;
+        };
+        let role = last["role"].as_str().unwrap_or("");
+        if role == "assistant" {
+            if let Some(tcs) = last["tool_calls"].as_array() {
+                if !tcs.is_empty() {
+                    for tc in tcs {
+                        if let Some(id) = tc["id"].as_str() {
+                            self.messages.push(json!({
+                                "role": "tool",
+                                "tool_call_id": id,
+                                "content": "{\"interrupted\":true,\"reason\":\"用户已语音打断\"}"
+                            }));
+                        }
+                    }
+                    self.messages.push(json!({
+                        "role": "assistant",
+                        "content": "(上一轮回答已被语音打断)"
+                    }));
+                }
+            }
+        } else if role == "tool" {
+            // Interrupted while speaking after tool results were pushed
+            self.messages.push(json!({
+                "role": "assistant",
+                "content": "(上一轮回答已被语音打断)"
+            }));
+        }
+    }
+
     pub fn push_user_text(&mut self, text: &str) {
+        self.sanitize_before_user_turn();
         self.messages.push(json!({
             "role": "user",
             "content": text
@@ -346,13 +382,13 @@ async fn parse_sse_stream(
     // Index -> (id, name, arguments)
     let mut tc_map: BTreeMap<usize, (String, String, String)> = BTreeMap::new();
 
-    loop {
+    'outer: loop {
         let next = tokio::time::timeout(inactivity_timeout, byte_stream.next())
             .await
             .map_err(|_| anyhow!("LLM 流式响应超时({}s 无数据)", inactivity_timeout.as_secs()))?;
 
         let Some(chunk_res) = next else {
-            break;
+            break 'outer;
         };
         let chunk = chunk_res?;
         line_buf.extend_from_slice(&chunk);
@@ -365,7 +401,7 @@ async fn parse_sse_stream(
             }
             let payload = line["data:".len()..].trim();
             if payload == "[DONE]" {
-                break;
+                break 'outer;
             }
             let obj: Value = match serde_json::from_str(payload) {
                 Ok(v) => v,
@@ -471,5 +507,47 @@ mod tests {
         assert!(early.contains("早期工具输出已折叠"));
         let recent = ctx.messages()[ctx.messages().len() - 2]["content"].as_str().unwrap();
         assert!(!recent.contains("早期工具输出已折叠"));
+    }
+
+    #[test]
+    fn test_sanitize_repairs_interrupted_tool_history() {
+        // Case 1: Interrupted mid-tool-execution (dangling assistant tool_calls)
+        let mut ctx = ConversationContext::new();
+        ctx.push_user_text("学第1课");
+        ctx.push_assistant(
+            "",
+            &[ToolCall {
+                id: "call_abc".to_string(),
+                name: "read_lesson".to_string(),
+                arguments: r#"{"lesson":1}"#.to_string(),
+            }],
+        );
+        ctx.push_user_text("文件菜单在哪？");
+        let roles: Vec<&str> = ctx
+            .messages()
+            .iter()
+            .filter_map(|m| m["role"].as_str())
+            .collect();
+        assert_eq!(roles, vec!["system", "user", "assistant", "tool", "assistant", "user"]);
+
+        // Case 2: Interrupted while speaking right after tool result
+        let mut ctx2 = ConversationContext::new();
+        ctx2.push_user_text("学第1课");
+        ctx2.push_assistant(
+            "",
+            &[ToolCall {
+                id: "call_xyz".to_string(),
+                name: "read_lesson".to_string(),
+                arguments: r#"{"lesson":1}"#.to_string(),
+            }],
+        );
+        ctx2.push_tool_result("call_xyz", &json!({"ok": true}));
+        ctx2.push_user_text("文件菜单在哪？");
+        let roles2: Vec<&str> = ctx2
+            .messages()
+            .iter()
+            .filter_map(|m| m["role"].as_str())
+            .collect();
+        assert_eq!(roles2, vec!["system", "user", "assistant", "tool", "assistant", "user"]);
     }
 }

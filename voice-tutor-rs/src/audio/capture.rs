@@ -1,6 +1,8 @@
 use anyhow::{anyhow, Result};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, Stream, StreamConfig};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use tokio::sync::mpsc;
 use tracing::{info, warn};
 
@@ -18,6 +20,7 @@ impl MicCapture {
         want_device: &str,
         state: AudioState,
         tx: mpsc::Sender<Vec<f32>>,
+        broken: Arc<AtomicBool>,
     ) -> Result<Self> {
         let host = cpal::default_host();
         let device = if !want_device.is_empty() {
@@ -52,7 +55,11 @@ impl MicCapture {
             device_name, src_rate, channels, sample_format
         );
 
-        let err_fn = |err| warn!("麦克风采集流错误: {}", err);
+        let broken_err = broken.clone();
+        let err_fn = move |err| {
+            warn!("麦克风采集流错误(将自动重连): {}", err);
+            broken_err.store(true, Ordering::Release);
+        };
 
         let push_mono = move |mono: Vec<f32>| {
             let pcm16k = if src_rate == 16000 {

@@ -192,6 +192,7 @@ pub struct VoiceTutorEngine {
     zemax: ZemaxManager,
     context: Arc<AsyncMutex<ConversationContext>>,
     active_task: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
+    task_running: Arc<std::sync::atomic::AtomicBool>,
     player: Arc<Mutex<Option<AudioPlayer>>>,
 }
 
@@ -223,6 +224,7 @@ impl VoiceTutorEngine {
             zemax,
             context: Arc::new(AsyncMutex::new(ConversationContext::new())),
             active_task: Arc::new(Mutex::new(None)),
+            task_running: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             player: Arc::new(Mutex::new(None)),
         });
 
@@ -261,15 +263,18 @@ impl VoiceTutorEngine {
         g.available_lessons = avail;
     }
 
-    fn interrupt_current(&self, announce: bool) -> u64 {
+    fn interrupt_current(&self, announce: bool, mark_latency: bool) -> u64 {
         let new_gen = self.audio_state.bump_gen();
         // Always clear any startup gate & speaking flag immediately so barge-in never stalls
         self.audio_state.startup_mute.store(false, Ordering::Release);
         self.audio_state.bot_speaking.store(false, Ordering::Release);
+        self.task_running.store(false, Ordering::Release);
         if let Some(handle) = self.active_task.lock().take() {
             handle.abort();
         }
-        self.latency.mark_interrupted();
+        if mark_latency {
+            self.latency.mark_interrupted();
+        }
         if announce {
             self.log("系统", "(已打断当前播报)");
         }
@@ -353,9 +358,11 @@ impl VoiceTutorEngine {
             let greeting = self.lessons.greeting_prompt();
             let eng_g = self.clone();
             let gen = self.audio_state.current_gen();
+            self.task_running.store(true, Ordering::Release);
             let handle = tokio::spawn(async move {
                 eng_g.clone().handle_llm_turn(&greeting, gen, true).await;
                 if eng_g.audio_state.current_gen() == gen {
+                    eng_g.task_running.store(false, Ordering::Release);
                     eng_g.set_phase(AssistantPhase::Listening);
                 }
             });
@@ -363,7 +370,8 @@ impl VoiceTutorEngine {
         }
 
         // 5. Load Silero VAD + SenseVoice INT8 ONNX in background thread and launch WASAPI mic pipeline
-        let (speech_tx, mut speech_rx) = mpsc::channel::<String>(8);
+        // Unbounded channel ensures the voice input / VAD task can NEVER stall on backpressure!
+        let (speech_tx, mut speech_rx) = mpsc::unbounded_channel::<String>();
         let eng_voice = self.clone();
         tokio::spawn(async move {
             eng_voice.init_and_run_voice_input(speech_tx).await;
@@ -385,7 +393,7 @@ impl VoiceTutorEngine {
                             self.dispatch_user_input(trimmed, "typed");
                         }
                         UiCommand::Interrupt => {
-                            self.interrupt_current(true);
+                            self.interrupt_current(true, true);
                         }
                         UiCommand::LearnFiles(files) => {
                             self.spawn_learn_files(files);
@@ -429,14 +437,14 @@ impl VoiceTutorEngine {
                             self.audio_state.set_tts_speed(next);
                         }
                         UiCommand::ClearChat => {
-                            self.interrupt_current(false);
+                            self.interrupt_current(false, true);
                             *self.context.lock().await = ConversationContext::new();
                             self.ui.lock().messages.clear();
                             self.log("系统", "对话上下文已清空。");
                         }
                         UiCommand::Shutdown(done_tx) => {
                             info!("正在优雅关闭 voice-tutor-rs …");
-                            self.interrupt_current(false);
+                            self.interrupt_current(false, false);
                             self.zemax.shutdown().await;
                             let _ = done_tx.send(());
                             break;
@@ -453,7 +461,7 @@ impl VoiceTutorEngine {
         }
     }
 
-    async fn init_and_run_voice_input(self: Arc<Self>, speech_tx: mpsc::Sender<String>) {
+    async fn init_and_run_voice_input(self: Arc<Self>, speech_tx: mpsc::UnboundedSender<String>) {
         let ort_dll = self.cfg.ort_dll_path();
         let vad_path = self.cfg.silero_vad_path();
         let stt_model = self.cfg.sensevoice_model_path();
@@ -510,128 +518,170 @@ impl VoiceTutorEngine {
 
         self.ui.lock().stt_ready = true;
 
-        let (pcm_tx, mut pcm_rx) = mpsc::channel::<Vec<f32>>(64);
-        let (mic_init_tx, mic_init_rx) = tokio::sync::oneshot::channel::<Result<String, String>>();
-        let want_in = self.cfg.audio_in_device.clone();
-        let audio_state_mic = self.audio_state.clone();
-        // Keep cpal::Stream (!Send on Windows WASAPI) cleanly alive on its own OS thread
-        std::thread::Builder::new()
-            .name("wasapi-mic".to_string())
-            .spawn(move || match MicCapture::start(&want_in, audio_state_mic, pcm_tx) {
-                Ok(m) => {
-                    let _ = mic_init_tx.send(Ok(m.device_name.clone()));
-                    // Keep stream alive until process exits
-                    loop {
-                        std::thread::park();
-                    }
-                }
-                Err(e) => {
-                    let _ = mic_init_tx.send(Err(e.to_string()));
-                }
-            })
-            .ok();
-
-        match mic_init_rx.await {
-            Ok(Ok(name)) => {
-                self.ui.lock().mic_name = name;
-            }
-            Ok(Err(e)) => {
-                self.log("系统", &format!("警告: 麦克风打开失败({e}), 仍可打字对话。"));
-                self.set_phase(AssistantPhase::Listening);
-                return;
-            }
-            Err(_) => {
-                self.log("系统", "警告: 麦克风初始化线程中断, 仍可打字对话。");
-                self.set_phase(AssistantPhase::Listening);
-                return;
-            }
-        }
-
         let mut seg = SpeechSegmenter::new(
             vad,
             self.cfg.vad_min_volume,
             self.cfg.vad_confidence,
             self.cfg.vad_stop_secs,
         );
-        self.set_phase(AssistantPhase::Listening);
 
-        while let Some(chunk) = pcm_rx.recv().await {
-            let events = seg.push_samples(&chunk, &self.audio_state);
-            for ev in events {
-                match ev {
-                    VadEvent::SpeechStart => {
-                        // Instant voice barge-in whenever assistant is speaking, thinking, or calling tools!
-                        if self.audio_state.bot_speaking.load(Ordering::Acquire)
-                            || self.active_task.lock().is_some()
-                        {
-                            info!("检测到语音打断 (Barge-In), 立即切断播报");
-                            self.interrupt_current(false);
-                        }
-                        self.set_phase(AssistantPhase::UserSpeaking);
-                        self.latency.clear_pending();
-                    }
-                    VadEvent::SpeechCancelled => {
-                        if matches!(self.ui.lock().phase, AssistantPhase::UserSpeaking) {
-                            self.set_phase(AssistantPhase::Listening);
-                        }
-                    }
-                    VadEvent::SpeechEnd(utterance) => {
-                        self.latency.begin("voice");
-                        self.set_phase(AssistantPhase::Recognizing);
+        // Self-healing microphone capture loop: automatically re-opens WASAPI capture stream
+        // if USB/headset audio drops out or errors transiently.
+        let mut first_open = true;
+        loop {
+            let (pcm_tx, mut pcm_rx) = mpsc::channel::<Vec<f32>>(64);
+            let (mic_init_tx, mic_init_rx) =
+                tokio::sync::oneshot::channel::<Result<String, String>>();
+            let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+            let mic_broken = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let mic_broken_cb = mic_broken.clone();
+            let want_in = self.cfg.audio_in_device.clone();
+            let audio_state_mic = self.audio_state.clone();
 
-                        let transcribed = if let Some(ref mimo) = mimo_asr {
-                            match mimo.transcribe(&utterance).await {
-                                Ok(t) if !t.trim().is_empty() => Ok(t),
-                                Ok(_) => Ok(String::new()),
-                                Err(e) => {
-                                    warn!("MiMo ASR 失败({e}), 自动回退本地 SenseVoice ONNX");
-                                    if let Some(ref local) = stt_local {
-                                        let stt_c = local.clone();
-                                        let utt = utterance.clone();
-                                        tokio::task::spawn_blocking(move || stt_c.transcribe(&utt))
+            std::thread::Builder::new()
+                .name("wasapi-mic".to_string())
+                .spawn(move || {
+                    match MicCapture::start(&want_in, audio_state_mic, pcm_tx, mic_broken_cb) {
+                        Ok(m) => {
+                            let _ = mic_init_tx.send(Ok(m.device_name.clone()));
+                            // Keep stream alive until watchdog signals reconnect or process exits
+                            let _ = stop_rx.recv();
+                            drop(m);
+                        }
+                        Err(e) => {
+                            let _ = mic_init_tx.send(Err(e.to_string()));
+                        }
+                    }
+                })
+                .ok();
+
+            match mic_init_rx.await {
+                Ok(Ok(name)) => {
+                    self.ui.lock().mic_name = name;
+                    if first_open {
+                        first_open = false;
+                        self.set_phase(AssistantPhase::Listening);
+                    }
+                }
+                Ok(Err(e)) => {
+                    if first_open {
+                        first_open = false;
+                        self.log("系统", &format!("警告: 麦克风打开失败({e}), 3秒后重试…"));
+                        self.set_phase(AssistantPhase::Listening);
+                    }
+                    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                    continue;
+                }
+                Err(_) => {
+                    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                    continue;
+                }
+            }
+
+            loop {
+                if mic_broken.load(Ordering::Acquire) {
+                    warn!("检测到麦克风流异常, 正在自动重启麦克风采集…");
+                    break;
+                }
+                let next_chunk =
+                    tokio::time::timeout(std::time::Duration::from_secs(4), pcm_rx.recv()).await;
+                let chunk = match next_chunk {
+                    Ok(Some(c)) => c,
+                    Ok(None) => {
+                        warn!("麦克风音频通道关闭, 正在自动重连…");
+                        break;
+                    }
+                    Err(_) => {
+                        warn!("麦克风 4 秒无音频帧(设备休眠或重连), 正在自动重启采集…");
+                        break;
+                    }
+                };
+
+                let events = seg.push_samples(&chunk, &self.audio_state);
+                for ev in events {
+                    match ev {
+                        VadEvent::SpeechStart => {
+                            // Instant voice barge-in whenever assistant is speaking, thinking, or running tools!
+                            if self.audio_state.bot_speaking.load(Ordering::Acquire)
+                                || self.task_running.load(Ordering::Acquire)
+                            {
+                                info!("检测到语音打断 (Barge-In), 立即切断播报");
+                                self.interrupt_current(false, true);
+                            }
+                            self.set_phase(AssistantPhase::UserSpeaking);
+                        }
+                        VadEvent::SpeechCancelled => {
+                            if matches!(self.ui.lock().phase, AssistantPhase::UserSpeaking) {
+                                self.set_phase(AssistantPhase::Listening);
+                            }
+                        }
+                        VadEvent::SpeechEnd(utterance) => {
+                            self.latency.begin("voice");
+                            self.set_phase(AssistantPhase::Recognizing);
+
+                            let transcribed = if let Some(ref mimo) = mimo_asr {
+                                match mimo.transcribe(&utterance).await {
+                                    Ok(t) if !t.trim().is_empty() => Ok(t),
+                                    Ok(_) => Ok(String::new()),
+                                    Err(e) => {
+                                        warn!("MiMo ASR 失败({e}), 自动回退本地 SenseVoice ONNX");
+                                        if let Some(ref local) = stt_local {
+                                            let stt_c = local.clone();
+                                            let utt = utterance.clone();
+                                            tokio::task::spawn_blocking(move || {
+                                                stt_c.transcribe(&utt)
+                                            })
                                             .await
                                             .unwrap_or_else(|je| Err(anyhow::anyhow!("{je}")))
-                                    } else {
-                                        Err(e)
+                                        } else {
+                                            Err(e)
+                                        }
                                     }
                                 }
-                            }
-                        } else if let Some(ref local) = stt_local {
-                            let stt_c = local.clone();
-                            tokio::task::spawn_blocking(move || stt_c.transcribe(&utterance))
-                                .await
-                                .unwrap_or_else(|je| Err(anyhow::anyhow!("{je}")))
-                        } else {
-                            Ok(String::new())
-                        };
+                            } else if let Some(ref local) = stt_local {
+                                let stt_c = local.clone();
+                                tokio::task::spawn_blocking(move || stt_c.transcribe(&utterance))
+                                    .await
+                                    .unwrap_or_else(|je| Err(anyhow::anyhow!("{je}")))
+                            } else {
+                                Ok(String::new())
+                            };
 
-                        match transcribed {
-                            Ok(text) if !text.trim().is_empty() => {
-                                self.latency.mark("transcript");
-                                info!("STT 识别: {}", text);
-                                let _ = speech_tx.send(text).await;
-                            }
-                            Ok(_) => {
-                                self.set_phase(AssistantPhase::Listening);
-                            }
-                            Err(e) => {
-                                warn!("STT 识别出错: {}", e);
-                                self.set_phase(AssistantPhase::Listening);
+                            match transcribed {
+                                Ok(text) if !text.trim().is_empty() => {
+                                    self.latency.mark("transcript");
+                                    info!("STT 识别: {}", text);
+                                    let _ = speech_tx.send(text);
+                                }
+                                Ok(_) => {
+                                    info!("STT 识别为空, 恢复聆听");
+                                    self.set_phase(AssistantPhase::Listening);
+                                }
+                                Err(e) => {
+                                    warn!("STT 识别出错: {}", e);
+                                    self.set_phase(AssistantPhase::Listening);
+                                }
                             }
                         }
                     }
                 }
             }
+
+            // Signal old capture thread to drop its WASAPI Stream before re-opening
+            let _ = stop_tx.send(());
+            tokio::time::sleep(std::time::Duration::from_millis(600)).await;
         }
     }
 
     fn dispatch_user_input(self: &Arc<Self>, text: String, source: &'static str) {
-        let gen = self.interrupt_current(false);
-        self.audio_state.startup_mute.store(false, Ordering::Release);
+        // Only mark latency interrupted for typed interrupts; for voice turns keep the live
+        // turn timer started at SpeechEnd so STT/first_text/first_audio telemetry stays intact!
+        let gen = self.interrupt_current(false, source == "typed");
         self.log("你", &text);
         if source == "typed" {
             self.latency.begin("typed");
         }
+        self.task_running.store(true, Ordering::Release);
 
         // Theory lecture direct bypass (101~105): deterministic zero-hallucination lecture streaming,
         // cleanly interruptible by voice barge-in or Esc!
@@ -640,7 +690,10 @@ impl VoiceTutorEngine {
             if !segments.is_empty() {
                 let eng = self.clone();
                 let handle = tokio::spawn(async move {
-                    eng.run_theory_bypass(n, segments, gen).await;
+                    eng.clone().run_theory_bypass(n, segments, gen).await;
+                    if eng.audio_state.current_gen() == gen {
+                        eng.task_running.store(false, Ordering::Release);
+                    }
                 });
                 *self.active_task.lock() = Some(handle);
                 return;
@@ -651,6 +704,7 @@ impl VoiceTutorEngine {
         let handle = tokio::spawn(async move {
             eng.clone().handle_llm_turn(&text, gen, false).await;
             if eng.audio_state.current_gen() == gen {
+                eng.task_running.store(false, Ordering::Release);
                 eng.set_phase(AssistantPhase::Listening);
             }
         });
@@ -809,6 +863,12 @@ impl VoiceTutorEngine {
             }));
 
             let tools_slice: &[Value] = if is_greeting { &[] } else { &all_tools };
+            info!(
+                "LLM 请求开始: round={} msgs={} tools={}",
+                round,
+                msgs.len(),
+                tools_slice.len()
+            );
             let turn_res = self
                 .llm
                 .stream_completion(&msgs, tools_slice, Some(&delta_tx))
@@ -816,7 +876,15 @@ impl VoiceTutorEngine {
             drop(delta_tx); // Close delta stream so chunker flushes trailing text!
 
             let turn = match turn_res {
-                Ok(t) => t,
+                Ok(t) => {
+                    info!(
+                        "LLM 返回: round={} text_chars={} tool_calls={}",
+                        round,
+                        t.text.chars().count(),
+                        t.tool_calls.len()
+                    );
+                    t
+                }
                 Err(e) => {
                     drop(chunker_task);
                     drop(speaker_task);
@@ -826,16 +894,18 @@ impl VoiceTutorEngine {
                 }
             };
 
+            // Persist assistant turn right after LLM finishes (before waiting for audio drain),
+            // so even if the user voice-interrupts mid-playback, conversation history stays valid!
+            if self.audio_state.current_gen() == gen {
+                let mut ctx = self.context.lock().await;
+                ctx.push_assistant(&turn.text, &turn.tool_calls);
+            }
+
             chunker_task.wait().await;
             speaker_task.wait().await;
 
             if self.audio_state.current_gen() != gen {
                 return;
-            }
-
-            {
-                let mut ctx = self.context.lock().await;
-                ctx.push_assistant(&turn.text, &turn.tool_calls);
             }
 
             if turn.tool_calls.is_empty() {
@@ -850,6 +920,7 @@ impl VoiceTutorEngine {
                 let args: Value =
                     serde_json::from_str(&tc.arguments).unwrap_or_else(|_| json!({}));
                 let status = tool_status_label(&tc.name);
+                info!("工具开始: {} args={}", tc.name, tc.arguments);
                 self.set_phase(AssistantPhase::ToolRunning(status.to_string()));
                 self.log("工具", &format!("{status} ({})", tc.name));
                 self.latency.tool_start(&tc.id);
@@ -857,6 +928,7 @@ impl VoiceTutorEngine {
                 let result = self.execute_tool(&tc.name, &args).await;
 
                 self.latency.tool_finish(&tc.id);
+                info!("工具完成: {}", tc.name);
                 self.ui.lock().zemax_connected = self.zemax.is_connected();
 
                 let mut ctx = self.context.lock().await;

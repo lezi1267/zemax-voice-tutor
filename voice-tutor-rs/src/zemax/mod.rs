@@ -117,7 +117,11 @@ impl ZemaxManager {
         if guard.is_none() {
             *guard = Some(self.spawn_bridge()?);
         }
-        let proc = guard.as_mut().unwrap();
+        // Cancellation safety: if voice barge-in aborts this future mid-I/O,
+        // the bridge pipe would hold an unread stale response. Taking `proc` out of
+        // `guard` guarantees a cancelled call drops/kills the desynced sidecar cleanly
+        // and only returns it to `guard` upon a complete matched response!
+        let mut proc = guard.take().unwrap();
 
         let id = Uuid::new_v4().simple().to_string();
         let req = json!({
@@ -142,6 +146,7 @@ impl ZemaxManager {
 
         match tokio::time::timeout(timeout, io_fut).await {
             Ok(Ok(v)) => {
+                *guard = Some(proc);
                 if v["ok"].as_bool() == Some(true) {
                     Ok(v["data"].clone())
                 } else {
@@ -150,18 +155,12 @@ impl ZemaxManager {
                 }
             }
             Ok(Err(e)) => {
-                // Bridge crashed or broken pipe: kill & reset for clean respawn next call
-                if let Some(mut dead) = guard.take() {
-                    let _ = dead.child.kill().await;
-                }
+                let _ = proc.child.kill().await;
                 self.connected.store(false, Ordering::Relaxed);
                 Err(e)
             }
             Err(_) => {
-                // Hard timeout: kill stuck sidecar cleanly — main voice process NEVER freezes!
-                if let Some(mut stuck) = guard.take() {
-                    let _ = stuck.child.kill().await;
-                }
+                let _ = proc.child.kill().await;
                 self.connected.store(false, Ordering::Relaxed);
                 Err(anyhow!(
                     "读取超时({}s):已重启隔离桥接进程。请检查 Zemax 交互扩展小窗;若持续无响应,请重开交互扩展。",
@@ -722,10 +721,11 @@ impl ZemaxManager {
     }
 
     async fn tool_point_at(&self, args: &Value) -> Value {
-        let name = args["name"].as_str().unwrap_or("").trim().to_string();
-        if name.is_empty() {
+        let raw_name = args["name"].as_str().unwrap_or("").trim().to_string();
+        if raw_name.is_empty() {
             return json!({ "error": "没说要点哪里,请给界面元素的名字" });
         }
+        let name = normalize_ui_target_name(&raw_name);
         {
             let lp = self.last_point.lock();
             if lp.0 == name && lp.1.elapsed() < Duration::from_secs(300) {
@@ -738,7 +738,7 @@ impl ZemaxManager {
         }
         let target = name.clone();
         let found = tokio::time::timeout(
-            Duration::from_secs(15),
+            Duration::from_secs(10),
             tokio::task::spawn_blocking(move || uia::find_opticstudio_element(&target)),
         )
         .await;
@@ -1003,6 +1003,30 @@ impl ZemaxManager {
             ),
         ]);
         list
+    }
+}
+
+/// Clean LLM-supplied UI element names like `"文件菜单（File）"` -> `"文件"`
+/// so UIA locates OpticStudio ribbon tabs/buttons cleanly.
+fn normalize_ui_target_name(raw: &str) -> String {
+    let mut s = raw.trim().to_string();
+    for sep in ['（', '('] {
+        if let Some(idx) = s.find(sep) {
+            let head = s[..idx].trim();
+            if !head.is_empty() {
+                s = head.to_string();
+            }
+        }
+    }
+    for suffix in ["菜单栏", "菜单", "选项卡", "标签页", "按钮"] {
+        if s.ends_with(suffix) && s.chars().count() > suffix.chars().count() {
+            s = s[..s.len() - suffix.len()].trim().to_string();
+        }
+    }
+    if s.is_empty() {
+        raw.trim().to_string()
+    } else {
+        s
     }
 }
 

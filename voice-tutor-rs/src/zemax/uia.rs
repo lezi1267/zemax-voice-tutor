@@ -54,7 +54,21 @@ mod win_uia {
         let (_guard, uia) = init_uia()?;
         let win = find_opticstudio_window(&uia)?;
         unsafe {
-            let _ = win.SetFocus();
+            // Fast path: ask UIA directly for an exact Name match (milliseconds vs scanning whole tree!)
+            use windows::core::VARIANT;
+            use windows::Win32::UI::Accessibility::UIA_NamePropertyId;
+            if let Ok(name_cond) = uia.CreatePropertyCondition(UIA_NamePropertyId, &VARIANT::from(target)) {
+                if let Ok(el) = win.FindFirst(TreeScope_Descendants, &name_cond) {
+                    if let Ok(rect) = el.CurrentBoundingRectangle() {
+                        if rect.right > rect.left && rect.bottom > rect.top {
+                            let cx = (rect.left + rect.right) / 2;
+                            let cy = (rect.top + rect.bottom) / 2;
+                            return Ok(Some((target.to_string(), cx, cy)));
+                        }
+                    }
+                }
+            }
+
             let true_cond = uia.CreateTrueCondition()?;
             let all = win.FindAll(TreeScope_Descendants, &true_cond)?;
             let count = all.Length()?;

@@ -18,13 +18,8 @@ use tracing::info;
 use crate::config::AppConfig;
 
 fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .with_target(false)
-        .init();
+    disable_console_quick_edit();
+    init_logging();
 
     zemax::win32_fix::set_dpi_aware();
 
@@ -177,6 +172,86 @@ fn run_preview_ui(extra_args: &[String]) -> Result<()> {
 }
 
 #[cfg(windows)]
+fn disable_console_quick_edit() {
+    use windows::Win32::System::Console::{
+        GetConsoleMode, GetStdHandle, SetConsoleMode, CONSOLE_MODE, ENABLE_EXTENDED_FLAGS,
+        ENABLE_QUICK_EDIT_MODE, STD_INPUT_HANDLE,
+    };
+    unsafe {
+        if let Ok(h) = GetStdHandle(STD_INPUT_HANDLE) {
+            let mut mode = CONSOLE_MODE(0);
+            if GetConsoleMode(h, &mut mode).is_ok() {
+                // Disable QuickEdit so clicking the console window can NEVER freeze stdout/logging!
+                let new_mode = CONSOLE_MODE(
+                    (mode.0 & !ENABLE_QUICK_EDIT_MODE.0) | ENABLE_EXTENDED_FLAGS.0,
+                );
+                let _ = SetConsoleMode(h, new_mode);
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn disable_console_quick_edit() {}
+
+/// Tee tracing logs to both console and a local `voice-tutor-rs.log` next to the exe
+/// so runtime diagnostics are always inspectable even when the console is minimized.
+fn init_logging() {
+    use std::io::{self, Write};
+    use std::sync::{Arc, Mutex};
+
+    struct TeeWriter {
+        file: Arc<Mutex<Option<std::fs::File>>>,
+    }
+
+    impl Write for TeeWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let _ = io::stdout().write_all(buf);
+            if let Ok(mut guard) = self.file.lock() {
+                if let Some(ref mut f) = *guard {
+                    let _ = f.write_all(buf);
+                    let _ = f.flush();
+                }
+            }
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            let _ = io::stdout().flush();
+            if let Ok(mut guard) = self.file.lock() {
+                if let Some(ref mut f) = *guard {
+                    let _ = f.flush();
+                }
+            }
+            Ok(())
+        }
+    }
+
+    let log_path = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("voice-tutor-rs.log")))
+        .unwrap_or_else(|| PathBuf::from("voice-tutor-rs.log"));
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&log_path)
+        .ok();
+    let shared_file = Arc::new(Mutex::new(file));
+
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .with_ansi(false)
+        .with_target(false)
+        .with_writer(move || TeeWriter {
+            file: shared_file.clone(),
+        })
+        .init();
+}
+
+#[cfg(windows)]
 fn acquire_single_instance_mutex() -> Option<windows::Win32::Foundation::HANDLE> {
     use windows::core::w;
     use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
@@ -285,7 +360,8 @@ fn run_bench_mic() -> Result<()> {
 
     let state = audio::AudioState::new(cfg.echo_guard, cfg.tts_speed);
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<f32>>(64);
-    let cap = audio::capture::MicCapture::start(&cfg.audio_in_device, state.clone(), tx)?;
+    let broken = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cap = audio::capture::MicCapture::start(&cfg.audio_in_device, state.clone(), tx, broken)?;
     println!(
         "DEFAULT_MIC=\"{}\" sample_rate={}Hz vad_min_volume={} vad_confidence={}",
         cap.device_name, cap.sample_rate, cfg.vad_min_volume, cfg.vad_confidence

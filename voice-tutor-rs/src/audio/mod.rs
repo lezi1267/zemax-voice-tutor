@@ -70,6 +70,7 @@ impl AudioState {
         self.speaker_rms_bits.store(v.to_bits(), Ordering::Relaxed);
     }
 
+    #[allow(dead_code)]
     pub fn speaker_rms(&self) -> f32 {
         f32::from_bits(self.speaker_rms_bits.load(Ordering::Relaxed))
     }
