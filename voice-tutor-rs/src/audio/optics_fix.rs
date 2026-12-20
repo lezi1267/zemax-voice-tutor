@@ -90,7 +90,9 @@ static RE_MIXED_TENS: Lazy<Regex> =
 static RE_CN_SURFACE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"第([一二三四五六七八九十])面").unwrap());
 static RE_CN_LESSON_SINGLE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"第([一二三四五六七八九十])课").unwrap());
+    Lazy::new(|| Regex::new(r"第([一二三四五六七八九十])[课克刻]").unwrap());
+static RE_ARABIC_LESSON_KE: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"(第?)\s*(\d{1,3})\s*[克刻]").unwrap());
 
 fn cn_digit_to_ascii(c: &str) -> &'static str {
     match c {
@@ -141,6 +143,17 @@ pub fn normalize_optics_transcript(raw: &str) -> String {
             format!("第{}课", cn_digit_to_ascii(&caps[1]))
         })
         .into_owned();
+    // Fix common homophone "1克 / 第1克 / 第101克" -> "第1课 / 第101课" in optical tutoring
+    s = RE_ARABIC_LESSON_KE
+        .replace_all(&s, |caps: &regex::Captures| {
+            let num: u32 = caps[2].parse().unwrap_or(0);
+            if (1..=10).contains(&num) || (101..=106).contains(&num) || (201..=205).contains(&num) {
+                format!("第{num}课")
+            } else {
+                caps[0].to_string()
+            }
+        })
+        .into_owned();
 
     // 5. Domain homophone & optical phrase dictionary
     for &(wrong, right) in PHRASE_FIXES {
@@ -178,5 +191,10 @@ mod tests {
             normalize_optics_transcript("在Z mark里帮我讨一下优化，再做一次quick focus对焦。"),
             "在Zemax里帮我跑一下优化，再做一次Quick Focus对焦。"
         );
+        assert_eq!(normalize_optics_transcript("1克。"), "第1课。");
+        assert_eq!(normalize_optics_transcript("开始第一克"), "开始第1课");
+        assert_eq!(normalize_optics_transcript("讲一下第101克"), "讲一下第101课");
+        // Non-lesson gram weight stays untouched
+        assert_eq!(normalize_optics_transcript("镜片重50克"), "镜片重50克");
     }
 }
