@@ -43,7 +43,7 @@ for r in [90, 95, 100, 105, 110]:
 
 ## 三、实验(10 分钟)
 
-**实验 A|API 优化的原子操作**:用 API 做第 3 课的事——把半径设为变量(`s1.CellFlag = ...` 或直接手工循环),调用 `oss.MFE.ApplyAndWaitForCompletion()` + 优化器 `oss.Optimize`——体会"优化器也是 API 的一部分"。
+**实验 A|API 优化的原子操作**:用 API 做第 3 课的事——把半径设为变量(`s1.RadiusCell.MakeSolveVariable()`),调用局部优化器(`tool = oss.Tools.OpenLocalOptimization(); tool.RunAndWaitForCompletion(); tool.Close()`)——体会"优化器也是 API 的一部分"。
 
 **实验 B|真正的生产力**:写一个循环,把第 6 课库克三片式的**第 1 片玻璃从 BK7 换成所有你猜得到的牌号**(SK16/F2/F15/SF2…),每个跑 RMS——**机器替你试遍玻璃库**,这就是光学设计自动化的雏形。
 

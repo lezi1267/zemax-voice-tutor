@@ -1098,6 +1098,7 @@ fn tool_status_label(name: &str) -> &'static str {
         "read_aberration" => "正在读赛德尔系数和场曲畸变…",
         "read_merit" => "正在读取评价函数…",
         "run_analysis" => "正在运行 OpticStudio 分析…",
+        "open_analysis" => "正在 OpticStudio 中打开分析窗口…",
         "edit_zemax" => "正在修改镜头(已自动备份)…",
         "restore_lens" => "正在恢复备份镜头…",
         "run_optimize" => "正在执行本地优化…",

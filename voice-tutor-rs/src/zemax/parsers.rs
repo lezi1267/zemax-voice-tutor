@@ -18,35 +18,80 @@ pub static ANALYSIS_ALIASES: Lazy<HashMap<&'static str, &'static str>> = Lazy::n
     HashMap::from([
         ("点列图", "StandardSpot"),
         ("标准点列图", "StandardSpot"),
+        ("点列", "StandardSpot"),
+        ("点内图", "StandardSpot"),
         ("spot", "StandardSpot"),
+        ("spotdiagram", "StandardSpot"),
         ("光扇图", "RayFan"),
         ("光线像差", "RayFan"),
+        ("光线像差图", "RayFan"),
         ("rayfan", "RayFan"),
         ("赛德尔图", "SeidelDiagram"),
+        ("赛德尔像差图", "SeidelDiagram"),
         ("赛德尔系数", "SeidelCoefficients"),
         ("mtf", "FftMtf"),
+        ("mtf曲线", "FftMtf"),
+        ("mtf曲线图", "FftMtf"),
+        ("fftmtf", "FftMtf"),
+        ("衍射mtf", "FftMtf"),
         ("调制传递函数", "FftMtf"),
+        ("fft调制传递函数", "FftMtf"),
+        ("离焦mtf", "FftThroughFocusMtf"),
+        ("惠更斯mtf", "HuygensMtf"),
+        ("huygensmtf", "HuygensMtf"),
         ("几何mtf", "GeometricMtf"),
+        ("2d布局", "Draw2D"),
+        ("2d布局图", "Draw2D"),
+        ("二维布局", "Draw2D"),
+        ("二维布局图", "Draw2D"),
+        ("截面图", "Draw2D"),
+        ("二维截面图", "Draw2D"),
+        ("光路图", "Draw2D"),
+        ("布局图", "Draw2D"),
+        ("layout", "Draw2D"),
+        ("3d布局", "Draw3D"),
+        ("3d布局图", "Draw3D"),
+        ("三维布局", "Draw3D"),
+        ("三维布局图", "Draw3D"),
+        ("3d模型", "Draw3D"),
+        ("3dlayout", "Draw3D"),
+        ("实体模型", "ShadedModel"),
+        ("阴影模型", "ShadedModel"),
         ("轴向像差", "LongitudinalAberration"),
+        ("轴向色差", "LongitudinalAberration"),
         ("纵向像差", "LongitudinalAberration"),
+        ("纵向色差", "LongitudinalAberration"),
         ("倍率色差", "LateralColor"),
         ("垂轴色差", "LateralColor"),
         ("场曲畸变", "FieldCurvatureAndDistortion"),
+        ("场曲和畸变", "FieldCurvatureAndDistortion"),
         ("场曲", "FieldCurvatureAndDistortion"),
+        ("畸变", "FieldCurvatureAndDistortion"),
         ("网格畸变", "GridDistortion"),
         ("基点", "CardinalPoints"),
         ("焦距", "CardinalPoints"),
         ("波前", "WavefrontMap"),
-        ("包围能量", "GeometricEncircledEnergy"),
+        ("波前图", "WavefrontMap"),
+        ("包围能量", "DiffractionEncircledEnergy"),
+        ("衍射包围能量", "DiffractionEncircledEnergy"),
+        ("几何包围能量", "GeometricEncircledEnergy"),
         ("点扩散", "FftPsf"),
+        ("点扩散函数", "FftPsf"),
         ("psf", "FftPsf"),
+        ("fftpsf", "FftPsf"),
+        ("惠更斯psf", "HuygensPsf"),
+        ("huygenspsf", "HuygensPsf"),
         ("焦点位移", "FocalShiftDiagram"),
         ("焦点漂移", "FocalShiftDiagram"),
         ("光程差", "OpticalPathFan"),
+        ("光程差图", "OpticalPathFan"),
+        ("opd", "OpticalPathFan"),
+        ("opd图", "OpticalPathFan"),
         ("渐晕", "VignettingDiagramSettings"),
         ("相对照度", "RelativeIllumination"),
         ("照明", "RelativeIllumination"),
-        ("阴影模型", "ShadedModel"),
+        ("玻璃图", "GlassMap"),
+        ("足迹图", "FootprintSettings"),
         ("系统检查", "SystemCheck"),
         ("公差直方图", "ToleranceHistogram"),
         ("公差良率", "ToleranceYield"),
@@ -56,6 +101,7 @@ pub static ANALYSIS_ALIASES: Lazy<HashMap<&'static str, &'static str>> = Lazy::n
         ("光线路径", "PathAnalysis"),
         ("泽尼克", "ZernikeStandardCoefficients"),
         ("离焦点列", "ThroughFocusSpot"),
+        ("离焦点列图", "ThroughFocusSpot"),
         ("全视场像差", "FullFieldAberration"),
         ("干涉图", "Interferogram"),
         ("rms弥散", "RMSFocus"),
@@ -69,9 +115,22 @@ pub fn resolve_analysis_name(name: &str, available: &[String]) -> (Option<String
     if s.is_empty() {
         return (None, available.to_vec());
     }
-    if let Some(&alias) = ANALYSIS_ALIASES.get(s.as_str()) {
-        if available.iter().any(|n| n == alias) {
-            return (Some(alias.to_string()), Vec::new());
+    let lookup_alias = |key: &str| -> Option<String> {
+        ANALYSIS_ALIASES
+            .get(key)
+            .filter(|&&alias| available.iter().any(|n| n == alias))
+            .map(|&alias| alias.to_string())
+    };
+    if let Some(hit) = lookup_alias(&s) {
+        return (Some(hit), Vec::new());
+    }
+    for suffix in ["曲线图", "曲线", "窗口", "分析图", "分析", "图"] {
+        if let Some(stripped) = s.strip_suffix(suffix) {
+            if !stripped.is_empty() {
+                if let Some(hit) = lookup_alias(stripped) {
+                    return (Some(hit), Vec::new());
+                }
+            }
         }
     }
     for n in available {
@@ -485,5 +544,29 @@ mod tests {
         let s = parse_seidel(seidel);
         assert_eq!(s["S1球差"], json!(0.123));
         assert_eq!(s["CT倍率色差"], json!(-0.002));
+    }
+
+    #[test]
+    fn test_resolve_analysis_window_aliases() {
+        let avail: Vec<String> = [
+            "StandardSpot",
+            "FftMtf",
+            "Draw2D",
+            "Draw3D",
+            "HuygensPsf",
+            "RayFan",
+            "OpticalPathFan",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(resolve_analysis_name("点列图", &avail).0.as_deref(), Some("StandardSpot"));
+        assert_eq!(resolve_analysis_name("点内图", &avail).0.as_deref(), Some("StandardSpot"));
+        assert_eq!(resolve_analysis_name("点列图窗口", &avail).0.as_deref(), Some("StandardSpot"));
+        assert_eq!(resolve_analysis_name("MTF曲线图", &avail).0.as_deref(), Some("FftMtf"));
+        assert_eq!(resolve_analysis_name("FFT MTF 曲线", &avail).0.as_deref(), Some("FftMtf"));
+        assert_eq!(resolve_analysis_name("3D布局图", &avail).0.as_deref(), Some("Draw3D"));
+        assert_eq!(resolve_analysis_name("光路图", &avail).0.as_deref(), Some("Draw2D"));
+        assert_eq!(resolve_analysis_name("惠更斯PSF", &avail).0.as_deref(), Some("HuygensPsf"));
     }
 }

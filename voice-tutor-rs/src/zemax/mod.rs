@@ -267,11 +267,16 @@ impl ZemaxManager {
         }
     }
 
-    async fn run_analysis_text(&self, analysis_name: &str, timeout: Duration) -> Result<String> {
+    async fn run_analysis_text(
+        &self,
+        analysis_name: &str,
+        keep_open: bool,
+        timeout: Duration,
+    ) -> Result<String> {
         let data = self
             .rpc_raw(
                 "run_analysis_raw",
-                json!({ "analysis": analysis_name }),
+                json!({ "analysis": analysis_name, "keep_open": keep_open }),
                 timeout,
             )
             .await?;
@@ -308,6 +313,7 @@ impl ZemaxManager {
             "read_aberration" => self.tool_read_aberration().await,
             "read_merit" => self.tool_read_merit().await,
             "run_analysis" => self.tool_run_analysis(args).await,
+            "open_analysis" => self.tool_open_analysis(args).await,
             "edit_zemax" => self.tool_edit_zemax(args).await,
             "restore_lens" => self.tool_restore_lens(args).await,
             "run_optimize" => self.tool_run_optimize(args).await,
@@ -343,7 +349,7 @@ impl ZemaxManager {
             ("光扇图", "RayFan", parsers::parse_rayfan),
             ("基点", "CardinalPoints", parsers::parse_cardinal),
         ] {
-            match self.run_analysis_text(aid, Duration::from_secs(25)).await {
+            match self.run_analysis_text(aid, false, Duration::from_secs(25)).await {
                 Ok(txt) => {
                     for (k, v) in parse_fn(&txt) {
                         out.insert(k, v);
@@ -375,7 +381,7 @@ impl ZemaxManager {
         if let Err(e) = self.ensure_connected(Duration::from_secs(25)).await {
             return json!({ "error": e.to_string() });
         }
-        match self.run_analysis_text("FftMtf", Duration::from_secs(30)).await {
+        match self.run_analysis_text("FftMtf", false, Duration::from_secs(30)).await {
             Ok(txt) => Value::Object(parsers::parse_mtf(&txt)),
             Err(e) => json!({ "error": e.to_string() }),
         }
@@ -387,7 +393,7 @@ impl ZemaxManager {
         }
         let mut out = Map::new();
         match self
-            .run_analysis_text("LongitudinalAberration", Duration::from_secs(25))
+            .run_analysis_text("LongitudinalAberration", false, Duration::from_secs(25))
             .await
         {
             Ok(txt) => {
@@ -400,7 +406,7 @@ impl ZemaxManager {
             }
         }
         match self
-            .run_analysis_text("LateralColor", Duration::from_secs(25))
+            .run_analysis_text("LateralColor", false, Duration::from_secs(25))
             .await
         {
             Ok(txt) => {
@@ -448,7 +454,7 @@ impl ZemaxManager {
         }
         let mut out = Map::new();
         match self
-            .run_analysis_text("SeidelCoefficients", Duration::from_secs(25))
+            .run_analysis_text("SeidelCoefficients", false, Duration::from_secs(25))
             .await
         {
             Ok(txt) => {
@@ -461,7 +467,7 @@ impl ZemaxManager {
             }
         }
         match self
-            .run_analysis_text("FieldCurvatureAndDistortion", Duration::from_secs(25))
+            .run_analysis_text("FieldCurvatureAndDistortion", false, Duration::from_secs(25))
             .await
         {
             Ok(txt) => {
@@ -488,6 +494,10 @@ impl ZemaxManager {
 
     async fn tool_run_analysis(&self, args: &Value) -> Value {
         let name = args["name"].as_str().unwrap_or("").trim();
+        let keep_open = args["保持打开"]
+            .as_bool()
+            .or_else(|| args["keep_open"].as_bool())
+            .unwrap_or(false);
         if let Err(e) = self.ensure_connected(Duration::from_secs(25)).await {
             return json!({ "error": e.to_string() });
         }
@@ -503,7 +513,7 @@ impl ZemaxManager {
             });
         };
         match self
-            .run_analysis_text(&target, Duration::from_secs(60))
+            .run_analysis_text(&target, keep_open, Duration::from_secs(60))
             .await
         {
             Ok(text) => {
@@ -515,6 +525,7 @@ impl ZemaxManager {
                 if lines.is_empty() {
                     return json!({
                         "分析": target,
+                        "窗口保持打开": keep_open,
                         "说明": "这个分析没有文本输出(只有图):改用 look_screen 看图"
                     });
                 }
@@ -526,10 +537,102 @@ impl ZemaxManager {
                 };
                 json!({
                     "分析": target,
+                    "窗口保持打开": keep_open,
                     "行数": lines.len(),
                     "数据": shown,
                     "说明": format!("原始分析输出文本,自己从里面挑数字,单位看表头{extra}")
                 })
+            }
+            Err(e) => json!({ "error": e.to_string() }),
+        }
+    }
+
+    async fn tool_open_analysis(&self, args: &Value) -> Value {
+        let name = args["name"].as_str().unwrap_or("").trim();
+        let reuse = args["复用已有"].as_bool().unwrap_or(true);
+        if let Err(e) = self.ensure_connected(Duration::from_secs(25)).await {
+            return json!({ "error": e.to_string() });
+        }
+        let names = match self.list_analyses().await {
+            Ok(n) => n,
+            Err(e) => return json!({ "error": e.to_string() }),
+        };
+        let (target, cands) = parsers::resolve_analysis_name(name, &names);
+        let Some(target) = target else {
+            return json!({
+                "error": format!("没认出要打开的窗口名「{name}」"),
+                "可选分析": cands.into_iter().take(40).collect::<Vec<_>>()
+            });
+        };
+        match self
+            .rpc_raw(
+                "open_analysis",
+                json!({ "analysis": target, "reuse": reuse }),
+                Duration::from_secs(60),
+            )
+            .await
+        {
+            Ok(v) => {
+                let text = v["text"].as_str().unwrap_or("");
+                let mut out = Map::new();
+                out.insert("ok".to_string(), json!(true));
+                out.insert("已打开分析".to_string(), json!(v["analysis"]));
+                out.insert("窗口标题".to_string(), json!(v["title"]));
+                out.insert("复用已有窗口".to_string(), json!(v["reused"]));
+                out.insert("窗口保持打开".to_string(), json!(true));
+                match target.as_str() {
+                    "StandardSpot" => {
+                        for (k, val) in parsers::parse_spot(text) {
+                            out.insert(k, val);
+                        }
+                    }
+                    "FftMtf" | "HuygensMtf" | "GeometricMtf" => {
+                        for (k, val) in parsers::parse_mtf(text) {
+                            out.insert(k, val);
+                        }
+                    }
+                    "RayFan" => {
+                        for (k, val) in parsers::parse_rayfan(text) {
+                            out.insert(k, val);
+                        }
+                    }
+                    "LongitudinalAberration" => {
+                        for (k, val) in parsers::parse_longitudinal(text) {
+                            out.insert(k, val);
+                        }
+                    }
+                    "LateralColor" => {
+                        for (k, val) in parsers::parse_lateral_color(text) {
+                            out.insert(k, val);
+                        }
+                    }
+                    "FieldCurvatureAndDistortion" => {
+                        for (k, val) in parsers::parse_field_curvature(text) {
+                            out.insert(k, val);
+                        }
+                    }
+                    "SeidelCoefficients" => {
+                        for (k, val) in parsers::parse_seidel(text) {
+                            out.insert(k, val);
+                        }
+                    }
+                    _ => {
+                        let lines: Vec<&str> = text
+                            .lines()
+                            .map(|l| l.trim_end())
+                            .filter(|l| !l.trim().is_empty())
+                            .take(40)
+                            .collect();
+                        if !lines.is_empty() {
+                            out.insert("摘要数据".to_string(), json!(lines.join("\n")));
+                        }
+                    }
+                }
+                out.insert(
+                    "说明".to_string(),
+                    json!("窗口已在 OpticStudio 中打开并保持常驻,不会被自动关闭"),
+                );
+                Value::Object(out)
             }
             Err(e) => json!({ "error": e.to_string() }),
         }
@@ -924,10 +1027,20 @@ impl ZemaxManager {
                 &[],
             ),
             tool_schema(
-                "run_analysis",
-                "跑 Zemax 里任意一个分析(波前、包围能量、焦点位移、渐晕、相对照度、公差直方图、泽尼克等),返回原始文本数据。",
+                "open_analysis",
+                "在 OpticStudio 界面中真正打开并保持常驻显示某个分析或布局窗口(不会自动关闭!),同时返回关键数值摘要。凡是学生说'打开点列图/MTF曲线图/2D布局/3D布局/光扇图/OPD/场曲畸变/赛德尔图/惠更斯PSF给我看看'时,必须调用本工具,严禁用 read_analysis/read_mtf 代替(那两个是后台读数会自动关窗)。",
                 json!({
-                    "name": { "type": "string", "description": "分析名字,中文或英文" }
+                    "name": { "type": "string", "description": "要打开的窗口名,如 点列图、MTF曲线图、2D布局、3D布局、实体模型、光扇图、光程差、场曲畸变、轴向色差、赛德尔图、波前图、惠更斯PSF、玻璃图" },
+                    "复用已有": { "type": "boolean", "description": "若同名窗口已打开是否直接刷新复用,默认 true;填 false 强制新开一个窗口" }
+                }),
+                &["name"],
+            ),
+            tool_schema(
+                "run_analysis",
+                "后台静默跑 Zemax 任意分析并拿原始文本数据(波前、包围能量、焦点位移、渐晕、相对照度、泽尼克等)。若学生同时想把窗口留在屏幕上,可把 保持打开 设为 true 或直接调 open_analysis。",
+                json!({
+                    "name": { "type": "string", "description": "分析名字,中文或英文" },
+                    "保持打开": { "type": "boolean", "description": "设为 true 则保留窗口不关闭,默认 false" }
                 }),
                 &["name"],
             ),
@@ -1088,7 +1201,7 @@ mod tests {
     fn test_tool_pruning_when_zemax_disabled() {
         let full = ZemaxManager::tool_schemas(true);
         let pruned = ZemaxManager::tool_schemas(false);
-        assert_eq!(full.len(), 15);
+        assert_eq!(full.len(), 16);
         assert_eq!(pruned.len(), 2); // read_screen + look_screen only
     }
 }

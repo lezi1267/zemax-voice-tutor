@@ -202,7 +202,9 @@ namespace ZemaxBridge
                 case "read_lde":
                     return ReadLdeCore(EnsureSystem());
                 case "run_analysis_raw":
-                    return RunAnalysisRawCore(EnsureSystem(), GetStr(p, "analysis", ""));
+                    return RunAnalysisRawCore(EnsureSystem(), GetStr(p, "analysis", ""), GetBool(p, "keep_open", false));
+                case "open_analysis":
+                    return OpenAnalysisCore(EnsureSystem(), GetStr(p, "analysis", ""), GetBool(p, "reuse", true));
                 case "read_merit":
                     return ReadMeritCore(EnsureSystem());
                 case "backup":
@@ -378,7 +380,19 @@ namespace ZemaxBridge
                 ILDERow s = lde.GetSurfaceAt(i);
                 var row = new Dictionary<string, object>();
                 row["面序号"] = i;
-                try { if (s.IsStop) row["是否光阑"] = true; } catch { }
+                if (i == 0)
+                    row["角色"] = "物面(OBJ)";
+                else if (i == nSurf - 1)
+                    row["角色"] = "像面(IMA,不可设材料或光学厚度)";
+                try
+                {
+                    if (s.IsStop)
+                    {
+                        row["是否光阑"] = true;
+                        if (!row.ContainsKey("角色")) row["角色"] = "光阑(STOP)";
+                    }
+                }
+                catch { }
                 string stype = "?";
                 try { stype = s.Type.ToString(); } catch { }
                 row["类型"] = stype;
@@ -524,14 +538,13 @@ namespace ZemaxBridge
             return result;
         }
 
-        private static string RunAnalysisText(IOpticalSystem oss, AnalysisIDM aid)
+        private static string TryExtractAnalysisText(IA_ a)
         {
-            IA_ a = oss.Analyses.New_Analysis_SettingsFirst(aid);
             string tmp = Path.Combine(Path.GetTempPath(), "zbr_" + Guid.NewGuid().ToString("N") + ".txt");
             try
             {
-                a.ApplyAndWaitForCompletion();
                 a.GetResults().GetTextFile(tmp);
+                if (!File.Exists(tmp)) return "";
                 byte[] raw = File.ReadAllBytes(tmp);
                 if (raw.Length >= 2 && raw[0] == 0xFF && raw[1] == 0xFE)
                     return Encoding.Unicode.GetString(raw, 2, raw.Length - 2);
@@ -542,20 +555,112 @@ namespace ZemaxBridge
                     text = text.Substring(1);
                 return text;
             }
+            catch
+            {
+                return "";
+            }
             finally
             {
-                try { a.Close(); } catch { }
                 try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
             }
         }
 
-        private static Dictionary<string, object> RunAnalysisRawCore(IOpticalSystem oss, string name)
+        private static string RunAnalysisText(IOpticalSystem oss, AnalysisIDM aid, bool keepOpen)
+        {
+            IA_ a = keepOpen
+                ? oss.Analyses.New_Analysis(aid)
+                : oss.Analyses.New_Analysis_SettingsFirst(aid);
+            try
+            {
+                a.ApplyAndWaitForCompletion();
+                return TryExtractAnalysisText(a);
+            }
+            finally
+            {
+                if (!keepOpen)
+                {
+                    try { a.Close(); } catch { }
+                }
+            }
+        }
+
+        private static string RunAnalysisText(IOpticalSystem oss, AnalysisIDM aid)
+        {
+            return RunAnalysisText(oss, aid, false);
+        }
+
+        private static Dictionary<string, object> RunAnalysisRawCore(IOpticalSystem oss, string name, bool keepOpen)
         {
             AnalysisIDM aid = (AnalysisIDM)Enum.Parse(typeof(AnalysisIDM), name, true);
-            string text = RunAnalysisText(oss, aid);
+            string text = RunAnalysisText(oss, aid, keepOpen);
             return new Dictionary<string, object>
             {
                 { "analysis", aid.ToString() },
+                { "kept_open", keepOpen },
+                { "text", text }
+            };
+        }
+
+        private static Dictionary<string, object> OpenAnalysisCore(IOpticalSystem oss, string name, bool reuseExisting)
+        {
+            AnalysisIDM aid = (AnalysisIDM)Enum.Parse(typeof(AnalysisIDM), name, true);
+            IA_ target = null;
+            bool reused = false;
+
+            if (reuseExisting)
+            {
+                try
+                {
+                    int count = oss.Analyses.NumberOfAnalyses;
+                    for (int i = 1; i <= count; i++)
+                    {
+                        IA_ existing = null;
+                        try { existing = oss.Analyses.Get_AnalysisAtIndex(i); } catch { }
+                        if (existing != null)
+                        {
+                            try
+                            {
+                                if (existing.AnalysisType == aid)
+                                {
+                                    target = existing;
+                                    reused = true;
+                                    break;
+                                }
+                            }
+                            catch { }
+                        }
+                    }
+                }
+                catch { }
+            }
+
+            if (target == null)
+            {
+                target = oss.Analyses.New_Analysis(aid);
+                if (target == null)
+                {
+                    throw new InvalidOperationException("OpticStudio 无法打开分析窗口: " + aid.ToString());
+                }
+            }
+
+            // Compute/refresh and intentionally DO NOT call target.Close() so the window stays visible!
+            target.ApplyAndWaitForCompletion();
+
+            string title = aid.ToString();
+            try
+            {
+                if (!string.IsNullOrWhiteSpace(target.Title))
+                    title = target.Title.Trim();
+            }
+            catch { }
+
+            string text = TryExtractAnalysisText(target);
+            return new Dictionary<string, object>
+            {
+                { "analysis", aid.ToString() },
+                { "title", title },
+                { "reused", reused },
+                { "kept_open", true },
                 { "text", text }
             };
         }
@@ -707,7 +812,20 @@ namespace ZemaxBridge
             foreach (object item in GetList(p, "insert"))
             {
                 int n = Convert.ToInt32(item, CultureInfo.InvariantCulture);
-                oss.LDE.InsertNewSurfaceAt(n);
+                int curCount = oss.LDE.NumberOfSurfaces;
+                if (n <= 0 || n >= curCount)
+                {
+                    throw new InvalidOperationException(
+                        string.Format(
+                            CultureInfo.InvariantCulture,
+                            "插入面序号 {0} 越界(当前共 {1} 个面, 0=物面, {2}=像面)。要在像面之前插面请填 {2}。",
+                            n, curCount, curCount - 1));
+                }
+                ILDERow added = oss.LDE.InsertNewSurfaceAt(n);
+                if (added == null)
+                {
+                    throw new InvalidOperationException("无法在第 " + n + " 面位置插入新面。");
+                }
                 inserted.Add(n);
             }
             if (inserted.Count > 0) sysd["插入面"] = inserted;
@@ -716,17 +834,54 @@ namespace ZemaxBridge
             foreach (object item in GetList(p, "remove"))
             {
                 int n = Convert.ToInt32(item, CultureInfo.InvariantCulture);
+                int curCount = oss.LDE.NumberOfSurfaces;
+                if (n <= 0 || n >= curCount - 1)
+                {
+                    throw new InvalidOperationException(
+                        string.Format(
+                            CultureInfo.InvariantCulture,
+                            "不能删除物面(0)或像面({0})。",
+                            curCount - 1));
+                }
                 oss.LDE.RemoveSurfaceAt(n);
                 removed.Add(n);
             }
             if (removed.Count > 0) sysd["删除面"] = removed;
 
             var edits = new List<Dictionary<string, object>>();
+            int totalSurfs = oss.LDE.NumberOfSurfaces;
+            int imaIdx = totalSurfs - 1;
             foreach (object item in GetList(p, "surfaces"))
             {
                 var e = item as Dictionary<string, object>;
                 if (e == null) continue;
                 int n = Convert.ToInt32(e["面"], CultureInfo.InvariantCulture);
+                if (n < 0 || n >= totalSurfs)
+                {
+                    throw new InvalidOperationException(
+                        string.Format(
+                            CultureInfo.InvariantCulture,
+                            "面序号 {0} 不存在(当前范围 0..{1}, 其中 {1} 是像面 IMA)。",
+                            n, imaIdx));
+                }
+
+                // Guardrail: never allow putting optical thickness / material / coordinate break onto the Image surface (IMA)!
+                if (n == imaIdx)
+                {
+                    bool badThick = e.ContainsKey("厚度") && e["厚度"] != null && Math.Abs(ParseOpticDouble(e["厚度"], false)) > 1e-12;
+                    bool badMat = e.ContainsKey("材料") && e["材料"] != null && !string.IsNullOrWhiteSpace(Convert.ToString(e["材料"], CultureInfo.InvariantCulture));
+                    bool badType = e.ContainsKey("表面类型") && e["表面类型"] != null && ParseSurfaceType(Convert.ToString(e["表面类型"], CultureInfo.InvariantCulture)) != SurfaceType.Standard;
+                    bool badThickSolve = (e.ContainsKey("厚度求解") && e["厚度求解"] != null) || (e.ContainsKey("厚度是变量") && e["厚度是变量"] != null && Convert.ToBoolean(e["厚度是变量"], CultureInfo.InvariantCulture));
+                    if (badThick || badMat || badType || badThickSolve)
+                    {
+                        throw new InvalidOperationException(
+                            string.Format(
+                                CultureInfo.InvariantCulture,
+                                "第 {0} 面是像面(IMA), 严禁给像面填厚度/材料/坐标间断! 若要新增元件请先用 插入面:[{0}] 在像面之前插面; 若要调后焦距请改像面前一面(第 {1} 面)的厚度。",
+                                imaIdx, Math.Max(0, imaIdx - 1)));
+                    }
+                }
+
                 ILDERow s = oss.LDE.GetSurfaceAt(n);
                 var changes = new Dictionary<string, object>();
 
@@ -747,14 +902,14 @@ namespace ZemaxBridge
                 if (e.ContainsKey("半径") && e["半径"] != null)
                 {
                     double before = s.Radius;
-                    s.Radius = Convert.ToDouble(e["半径"], CultureInfo.InvariantCulture);
-                    changes["半径"] = before + " → " + s.Radius;
+                    s.Radius = ParseOpticDouble(e["半径"], true);
+                    changes["半径"] = SanitizeDouble(before, true) + " → " + SanitizeDouble(s.Radius, true);
                 }
                 if (e.ContainsKey("厚度") && e["厚度"] != null)
                 {
                     double before = s.Thickness;
-                    s.Thickness = Convert.ToDouble(e["厚度"], CultureInfo.InvariantCulture);
-                    changes["厚度"] = before + " → " + s.Thickness;
+                    s.Thickness = ParseOpticDouble(e["厚度"], false);
+                    changes["厚度"] = SanitizeDouble(before, false) + " → " + SanitizeDouble(s.Thickness, false);
                 }
                 if (e.ContainsKey("材料") && e["材料"] != null)
                 {
@@ -1182,13 +1337,39 @@ namespace ZemaxBridge
             {
                 tool.Close();
             }
-            double imgThick = oss.LDE.GetSurfaceAt(oss.LDE.NumberOfSurfaces - 1).Thickness;
+            int prevIdx = Math.Max(0, oss.LDE.NumberOfSurfaces - 2);
+            double bflThick = oss.LDE.GetSurfaceAt(prevIdx).Thickness;
             return new Dictionary<string, object>
             {
                 { "成功", ok },
                 { "报错", err },
-                { "像面位置", SanitizeDouble(imgThick, false) }
+                { "调整面序号", prevIdx },
+                { "像面前厚度_BFL", SanitizeDouble(bflThick, false) }
             };
+        }
+
+        private static double ParseOpticDouble(object val, bool isRadius)
+        {
+            if (val is string)
+            {
+                string s = ((string)val).Trim();
+                string low = s.ToLowerInvariant();
+                if (low == "inf" || low == "infinity" || s.Contains("无穷") || s.Contains("无限") || s == "平面")
+                    return double.PositiveInfinity;
+                double parsed = double.Parse(s, CultureInfo.InvariantCulture);
+                if (isRadius && parsed == 0.0) return double.PositiveInfinity;
+                return parsed;
+            }
+            double num = Convert.ToDouble(val, CultureInfo.InvariantCulture);
+            if (isRadius && num == 0.0) return double.PositiveInfinity;
+            return num;
+        }
+
+        private static bool GetBool(Dictionary<string, object> d, string key, bool def)
+        {
+            if (d == null || !d.ContainsKey(key) || d[key] == null) return def;
+            try { return Convert.ToBoolean(d[key], CultureInfo.InvariantCulture); }
+            catch { return def; }
         }
 
         private static string GetStr(Dictionary<string, object> d, string key, string def)
