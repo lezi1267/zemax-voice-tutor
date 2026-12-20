@@ -232,39 +232,54 @@ impl ZemaxManager {
         });
     }
 
-    fn next_backup_path(&self) -> (String, PathBuf) {
+    fn snapshots_file(&self) -> PathBuf {
+        self.backups_dir.join("undo_snapshots.json")
+    }
+
+    fn load_snapshots(&self) -> Vec<Value> {
+        let p = self.snapshots_file();
+        let Ok(raw) = std::fs::read_to_string(&p) else {
+            return Vec::new();
+        };
+        serde_json::from_str::<Vec<Value>>(&raw).unwrap_or_default()
+    }
+
+    fn save_snapshots(&self, items: &[Value]) {
         let _ = std::fs::create_dir_all(&self.backups_dir);
+        let p = self.snapshots_file();
+        let tmp = p.with_extension("tmp");
+        if let Ok(text) = serde_json::to_string(items) {
+            if std::fs::write(&tmp, text).is_ok() {
+                if std::fs::rename(&tmp, &p).is_err() {
+                    let _ = std::fs::copy(&tmp, &p);
+                    let _ = std::fs::remove_file(&tmp);
+                }
+            }
+        }
+    }
+
+    /// Record a lossless ZOS-API snapshot into a single JSON file (`undo_snapshots.json`)
+    /// instead of calling `SaveAs(*.zmx)` — zero `.zmx` clutter and zero OpticStudio MRU pollution!
+    fn push_snapshot(&self, tag: &str, snapshot: Value) -> String {
         let now = Local::now();
-        let name = format!(
-            "lens_{}_{:03}.zmx",
+        let id = format!(
+            "snap_{}_{:03}_{tag}",
             now.format("%Y%m%d_%H%M%S"),
             now.timestamp_subsec_millis()
         );
-        let path = self.backups_dir.join(&name);
-        (name, path)
-    }
-
-    fn prune_backups(&self) {
-        let Ok(rd) = std::fs::read_dir(&self.backups_dir) else {
-            return;
-        };
-        let mut files: Vec<PathBuf> = rd
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| {
-                p.file_name()
-                    .and_then(|s| s.to_str())
-                    .map(|n| n.starts_with("lens_") && n.ends_with(".zmx"))
-                    .unwrap_or(false)
-            })
-            .collect();
-        files.sort();
-        if files.len() > self.backup_keep {
-            let to_remove = files.len() - self.backup_keep;
-            for f in files.into_iter().take(to_remove) {
-                let _ = std::fs::remove_file(f);
-            }
+        let mut items = self.load_snapshots();
+        items.push(json!({
+            "id": id,
+            "time": now.format("%Y-%m-%d %H:%M:%S").to_string(),
+            "tag": tag,
+            "snapshot": snapshot,
+        }));
+        if items.len() > self.backup_keep {
+            let drain = items.len() - self.backup_keep;
+            items.drain(0..drain);
         }
+        self.save_snapshots(&items);
+        id
     }
 
     async fn run_analysis_text(
@@ -702,9 +717,8 @@ impl ZemaxManager {
         if let Err(e) = self.ensure_connected(Duration::from_secs(25)).await {
             return json!({ "error": e.to_string() });
         }
-        let (backup_name, backup_path) = self.next_backup_path();
         let params = json!({
-            "backup_path": backup_path.display().to_string(),
+            "capture_snapshot": true,
             "insert": args.get("插入面").cloned().unwrap_or(json!([])),
             "remove": args.get("删除面").cloned().unwrap_or(json!([])),
             "surfaces": args.get("面改动").cloned().unwrap_or(json!([])),
@@ -720,10 +734,12 @@ impl ZemaxManager {
             .await
         {
             Ok(mut v) => {
-                self.prune_backups();
                 self.drop_read_cache();
                 if let Some(obj) = v.as_object_mut() {
-                    obj.insert("已备份".to_string(), json!(backup_name));
+                    if let Some(snap) = obj.remove("pre_snapshot") {
+                        let snap_id = self.push_snapshot("edit", snap);
+                        obj.insert("已备份快照".to_string(), json!(snap_id));
+                    }
                 }
                 v
             }
@@ -735,55 +751,79 @@ impl ZemaxManager {
         if let Err(e) = self.ensure_connected(Duration::from_secs(25)).await {
             return json!({ "error": e.to_string() });
         }
-        let mut files: Vec<PathBuf> = std::fs::read_dir(&self.backups_dir)
-            .ok()
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| {
-                p.file_name()
-                    .and_then(|s| s.to_str())
-                    .map(|n| n.starts_with("lens_") && n.ends_with(".zmx"))
-                    .unwrap_or(false)
-            })
-            .collect();
-        files.sort();
-        if files.is_empty() {
-            return json!({ "error": "没有备份可回滚:data\\backups\\ 是空的" });
-        }
         let want = args["备份"].as_str().unwrap_or("").trim();
-        let target = if want.is_empty() {
-            files.last().unwrap().clone()
-        } else {
-            self.backups_dir.join(want)
-        };
-        let recent_names: Vec<String> = files
-            .iter()
-            .rev()
-            .take(5)
-            .rev()
-            .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
-            .collect();
-        if !target.is_file() {
-            return json!({
-                "error": format!("找不到备份 {want};最近的有: {}", recent_names.join(", "))
-            });
+
+        // Explicit legacy .zmx fallback only if user specifically asks for a .zmx filename
+        if want.ends_with(".zmx") {
+            let target = self.backups_dir.join(want);
+            if !target.is_file() {
+                return json!({ "error": format!("找不到备份文件 {want}") });
+            }
+            return match self
+                .rpc_raw(
+                    "load",
+                    json!({ "path": target.display().to_string() }),
+                    Duration::from_secs(40),
+                )
+                .await
+            {
+                Ok(v) => {
+                    self.drop_read_cache();
+                    json!({ "已恢复": want, "现在": v["现在"] })
+                }
+                Err(e) => json!({ "error": e.to_string() }),
+            };
         }
+
+        // Default: restore from zero-MRU-pollution JSON snapshot stack!
+        let mut items = self.load_snapshots();
+        if items.is_empty() {
+            return json!({ "error": "没有可回滚的内存快照(还没做过自动修改)" });
+        }
+
+        let target_idx = if want.is_empty() {
+            items.len() - 1
+        } else if let Some(pos) = items.iter().position(|it| it["id"].as_str() == Some(want)) {
+            pos
+        } else {
+            let recent: Vec<String> = items
+                .iter()
+                .rev()
+                .take(5)
+                .rev()
+                .filter_map(|it| it["id"].as_str().map(|s| s.to_string()))
+                .collect();
+            return json!({
+                "error": format!("找不到快照 {want};最近的有: {}", recent.join(", "))
+            });
+        };
+
+        let chosen = items[target_idx].clone();
+        let chosen_id = chosen["id"].as_str().unwrap_or("snapshot").to_string();
         match self
             .rpc_raw(
-                "load",
-                json!({ "path": target.display().to_string() }),
+                "restore_snapshot",
+                json!({ "snapshot": chosen["snapshot"] }),
                 Duration::from_secs(40),
             )
             .await
         {
             Ok(v) => {
+                // Pop restored & newer snapshots so repeating "撤销" naturally steps further back!
+                items.truncate(target_idx);
+                self.save_snapshots(&items);
                 self.drop_read_cache();
+                let remaining: Vec<String> = items
+                    .iter()
+                    .rev()
+                    .take(5)
+                    .rev()
+                    .filter_map(|it| it["id"].as_str().map(|s| s.to_string()))
+                    .collect();
                 json!({
-                    "已恢复": target.file_name().unwrap_or_default().to_string_lossy(),
+                    "已恢复": chosen_id,
                     "现在": v["现在"],
-                    "还有这些备份": recent_names,
+                    "还有这些备份": remaining,
                 })
             }
             Err(e) => json!({ "error": e.to_string() }),
@@ -794,9 +834,8 @@ impl ZemaxManager {
         if let Err(e) = self.ensure_connected(Duration::from_secs(25)).await {
             return json!({ "error": e.to_string() });
         }
-        let (backup_name, backup_path) = self.next_backup_path();
         let params = json!({
-            "backup_path": backup_path.display().to_string(),
+            "capture_snapshot": true,
             "variables": args.get("变量").cloned().unwrap_or(json!([])),
         });
         match self
@@ -804,10 +843,12 @@ impl ZemaxManager {
             .await
         {
             Ok(mut v) => {
-                self.prune_backups();
                 self.drop_read_cache();
                 if let Some(obj) = v.as_object_mut() {
-                    obj.insert("已备份".to_string(), json!(backup_name));
+                    if let Some(snap) = obj.remove("pre_snapshot") {
+                        let snap_id = self.push_snapshot("opt", snap);
+                        obj.insert("已备份快照".to_string(), json!(snap_id));
+                    }
                 }
                 v
             }
@@ -1177,9 +1218,9 @@ impl ZemaxManager {
             ),
             tool_schema(
                 "restore_lens",
-                "将镜头恢复成备份(每次改镜头/优化前自动备份),不填 备份 参数则退回最近一次。",
+                "按内存/JSON 无痕快照恢复修改前的镜头状态(每次改镜头/优化前自动记录快照,不生成 .zmx 也不污染最近文件列表),不填 备份 参数则退回最近一步。",
                 json!({
-                    "备份": { "type": "string", "description": "备份文件名;留空=最近一次" }
+                    "备份": { "type": "string", "description": "快照 ID;留空=退回最近一步" }
                 }),
                 &[],
             ),
@@ -1271,5 +1312,35 @@ mod tests {
         let pruned = ZemaxManager::tool_schemas(false);
         assert_eq!(full.len(), 17);
         assert_eq!(pruned.len(), 2); // read_screen + look_screen only
+    }
+
+    #[test]
+    fn test_snapshot_ring_buffer_creates_no_zmx_files() {
+        let dir = std::env::temp_dir().join(format!("vt_rs_snap_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cfg = AppConfig::load().unwrap();
+        cfg.backups_dir = dir.clone();
+        cfg.backup_keep = 3;
+        let vision = VisionClient::new(&cfg);
+        let zm = ZemaxManager::new(&cfg, vision);
+
+        for i in 0..5 {
+            zm.push_snapshot("edit", json!({ "step": i }));
+        }
+        let snaps = zm.load_snapshots();
+        assert_eq!(snaps.len(), 3);
+        assert_eq!(snaps[0]["snapshot"]["step"], json!(2));
+        assert_eq!(snaps[2]["snapshot"]["step"], json!(4));
+
+        // Verify ZERO .zmx files were created
+        let zmx_count = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("zmx"))
+            .count();
+        assert_eq!(zmx_count, 0);
+        assert!(dir.join("undo_snapshots.json").is_file());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

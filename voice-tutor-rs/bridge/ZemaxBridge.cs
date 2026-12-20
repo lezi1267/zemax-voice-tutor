@@ -213,6 +213,10 @@ namespace ZemaxBridge
                     return BackupCore(EnsureSystem(), GetStr(p, "path", ""));
                 case "load":
                     return LoadCore(EnsureSystem(), GetStr(p, "path", ""));
+                case "snapshot":
+                    return CaptureSnapshotCore(EnsureSystem());
+                case "restore_snapshot":
+                    return RestoreSnapshotCore(EnsureSystem(), GetDict(p, "snapshot"));
                 case "edit_zemax":
                     return EditZemaxCore(EnsureSystem(), p);
                 case "run_optimize":
@@ -829,6 +833,463 @@ namespace ZemaxBridge
             };
         }
 
+        private static object EncodeOpticDouble(double v)
+        {
+            if (double.IsPositiveInfinity(v)) return "Inf";
+            if (double.IsNegativeInfinity(v)) return "-Inf";
+            if (double.IsNaN(v)) return 0.0;
+            return v;
+        }
+
+        private static double DecodeOpticDouble(object val, bool isRadius)
+        {
+            if (val == null) return isRadius ? double.PositiveInfinity : 0.0;
+            if (val is string)
+            {
+                string s = ((string)val).Trim();
+                if (s == "Inf" || s.Equals("Infinity", StringComparison.OrdinalIgnoreCase)) return double.PositiveInfinity;
+                if (s == "-Inf" || s.Equals("-Infinity", StringComparison.OrdinalIgnoreCase)) return double.NegativeInfinity;
+                double parsed;
+                if (double.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out parsed))
+                    return (isRadius && parsed == 0.0) ? double.PositiveInfinity : parsed;
+                return isRadius ? double.PositiveInfinity : 0.0;
+            }
+            double num = Convert.ToDouble(val, CultureInfo.InvariantCulture);
+            return (isRadius && num == 0.0) ? double.PositiveInfinity : num;
+        }
+
+        private static void RestoreCellSolve(IEditorCell cell, string solveStr)
+        {
+            if (cell == null || string.IsNullOrEmpty(solveStr)) return;
+            try
+            {
+                if (solveStr == "Variable")
+                {
+                    cell.MakeSolveVariable();
+                }
+                else if (solveStr == "Fixed")
+                {
+                    cell.MakeSolveFixed();
+                }
+                else if (solveStr == "MarginalRayHeight")
+                {
+                    ISolveData sd = cell.CreateSolveType(SolveType.MarginalRayHeight);
+                    cell.SetSolveData(sd);
+                }
+                else if (solveStr == "MaterialSubstitute")
+                {
+                    ISolveData sd = cell.CreateSolveType(SolveType.MaterialSubstitute);
+                    cell.SetSolveData(sd);
+                }
+                else if (solveStr == "Automatic")
+                {
+                    ISolveData sd = cell.CreateSolveType(SolveType.Automatic);
+                    cell.SetSolveData(sd);
+                }
+            }
+            catch { }
+        }
+
+        /// Capture complete system state (LDE + Aperture + Fields + Wavelengths + MFE)
+        /// purely via ZOS-API WITHOUT calling SaveAs(), so OpticStudio's Recent Files list
+        /// and active SystemFile path are NEVER polluted or hijacked!
+        private static Dictionary<string, object> CaptureSnapshotCore(IOpticalSystem oss)
+        {
+            ILensDataEditor lde = oss.LDE;
+            int nSurf = lde.NumberOfSurfaces;
+            var surfaces = new List<Dictionary<string, object>>();
+
+            for (int i = 0; i < nSurf; i++)
+            {
+                ILDERow s = lde.GetSurfaceAt(i);
+                var row = new Dictionary<string, object>();
+                row["type"] = s.Type.ToString();
+                row["is_stop"] = s.IsStop;
+                try { row["comment"] = s.Comment ?? ""; } catch { row["comment"] = ""; }
+                try { row["radius"] = EncodeOpticDouble(s.Radius); } catch { row["radius"] = "Inf"; }
+                row["radius_solve"] = GetSolveStr(s.RadiusCell);
+                try { row["thickness"] = EncodeOpticDouble(s.Thickness); } catch { row["thickness"] = 0.0; }
+                row["thickness_solve"] = GetSolveStr(s.ThicknessCell);
+                try { row["material"] = s.Material ?? ""; } catch { row["material"] = ""; }
+                row["material_solve"] = GetSolveStr(s.MaterialCell);
+                try { row["conic"] = EncodeOpticDouble(s.Conic); } catch { row["conic"] = 0.0; }
+                row["conic_solve"] = GetSolveStr(s.ConicCell);
+                try
+                {
+                    string sdSolve = GetSolveStr(s.SemiDiameterCell);
+                    row["semi_solve"] = sdSolve;
+                    if (sdSolve == "Fixed") row["semi"] = EncodeOpticDouble(s.SemiDiameter);
+                }
+                catch { }
+                try
+                {
+                    string msdSolve = GetSolveStr(s.MechanicalSemiDiameterCell);
+                    row["mech_semi_solve"] = msdSolve;
+                    if (msdSolve == "Fixed") row["mech_semi"] = EncodeOpticDouble(s.MechanicalSemiDiameter);
+                }
+                catch { }
+                try { row["coating"] = s.Coating ?? ""; } catch { row["coating"] = ""; }
+
+                var pars = new List<Dictionary<string, object>>();
+                for (int k = 0; k <= 12; k++)
+                {
+                    try
+                    {
+                        IEditorCell cell = s.GetSurfaceCell(ParIndexToColumn(k));
+                        if (cell == null || !cell.IsActive) continue;
+                        double val = cell.DoubleValue;
+                        string sv = GetSolveStr(cell);
+                        if (Math.Abs(val) > 1e-18 || sv != "Fixed")
+                        {
+                            pars.Add(new Dictionary<string, object>
+                            {
+                                { "idx", k },
+                                { "val", EncodeOpticDouble(val) },
+                                { "solve", sv }
+                            });
+                        }
+                    }
+                    catch { }
+                }
+                if (pars.Count > 0) row["pars"] = pars;
+                surfaces.Add(row);
+            }
+
+            var fields = new List<Dictionary<string, object>>();
+            string fieldType = "Angle";
+            try
+            {
+                IFields flds = oss.SystemData.Fields;
+                fieldType = flds.GetFieldType().ToString();
+                for (int n = 1; n <= flds.NumberOfFields; n++)
+                {
+                    IField f = flds.GetField(n);
+                    fields.Add(new Dictionary<string, object>
+                    {
+                        { "x", f.X },
+                        { "y", f.Y },
+                        { "w", f.Weight }
+                    });
+                }
+            }
+            catch { }
+
+            var wavelengths = new List<Dictionary<string, object>>();
+            try
+            {
+                IWavelengths wls = oss.SystemData.Wavelengths;
+                for (int n = 1; n <= wls.NumberOfWavelengths; n++)
+                {
+                    IWavelength w = wls.GetWavelength(n);
+                    wavelengths.Add(new Dictionary<string, object>
+                    {
+                        { "wl", w.Wavelength },
+                        { "w", w.Weight },
+                        { "primary", w.IsPrimary }
+                    });
+                }
+            }
+            catch { }
+
+            var mfeOps = new List<Dictionary<string, object>>();
+            try
+            {
+                IMeritFunctionEditor mfe = oss.MFE;
+                MeritColumn[] paramCols = new[] {
+                    MeritColumn.Param1, MeritColumn.Param2, MeritColumn.Param3, MeritColumn.Param4,
+                    MeritColumn.Param5, MeritColumn.Param6, MeritColumn.Param7, MeritColumn.Param8
+                };
+                int nOps = Math.Min(mfe.NumberOfOperands, 300);
+                for (int i = 1; i <= nOps; i++)
+                {
+                    IMFERow r = mfe.GetOperandAt(i);
+                    var op = new Dictionary<string, object>
+                    {
+                        { "type", r.Type.ToString() },
+                        { "target", EncodeOpticDouble(r.Target) },
+                        { "weight", EncodeOpticDouble(r.Weight) }
+                    };
+                    var ps = new List<Dictionary<string, object>>();
+                    for (int k = 0; k < paramCols.Length; k++)
+                    {
+                        try
+                        {
+                            IEditorCell c = r.GetOperandCell(paramCols[k]);
+                            if (c == null || !c.IsActive) continue;
+                            string dt = c.DataType.ToString();
+                            if (dt == "Integer")
+                            {
+                                if (c.IntegerValue != 0)
+                                    ps.Add(new Dictionary<string, object> { { "k", k }, { "dt", "I" }, { "v", c.IntegerValue } });
+                            }
+                            else if (dt == "Double")
+                            {
+                                if (Math.Abs(c.DoubleValue) > 1e-18)
+                                    ps.Add(new Dictionary<string, object> { { "k", k }, { "dt", "D" }, { "v", EncodeOpticDouble(c.DoubleValue) } });
+                            }
+                            else if (!string.IsNullOrEmpty(c.Value))
+                            {
+                                ps.Add(new Dictionary<string, object> { { "k", k }, { "dt", "S" }, { "v", c.Value } });
+                            }
+                        }
+                        catch { }
+                    }
+                    if (ps.Count > 0) op["p"] = ps;
+                    mfeOps.Add(op);
+                }
+            }
+            catch { }
+
+            return new Dictionary<string, object>
+            {
+                { "aperture_type", oss.SystemData.Aperture.ApertureType.ToString() },
+                { "aperture_value", oss.SystemData.Aperture.ApertureValue },
+                { "field_type", fieldType },
+                { "fields", fields },
+                { "wavelengths", wavelengths },
+                { "surfaces", surfaces },
+                { "mfe", mfeOps }
+            };
+        }
+
+        private static Dictionary<string, object> RestoreSnapshotCore(IOpticalSystem oss, Dictionary<string, object> snap)
+        {
+            if (snap == null || !snap.ContainsKey("surfaces"))
+                throw new ArgumentException("无效的快照数据");
+
+            IList surfList = GetList(snap, "surfaces");
+            int targetN = surfList.Count;
+            if (targetN < 2) throw new ArgumentException("快照面数异常(<2)");
+
+            ILensDataEditor lde = oss.LDE;
+            while (lde.NumberOfSurfaces < targetN)
+                lde.InsertNewSurfaceAt(lde.NumberOfSurfaces - 1);
+            while (lde.NumberOfSurfaces > targetN)
+                lde.RemoveSurfaceAt(lde.NumberOfSurfaces - 2);
+
+            for (int i = 0; i < targetN; i++)
+            {
+                var row = surfList[i] as Dictionary<string, object>;
+                if (row == null) continue;
+                ILDERow s = lde.GetSurfaceAt(i);
+                bool isIma = (i == targetN - 1);
+
+                // Reset solves to Fixed before writing numeric values
+                try { s.RadiusCell.MakeSolveFixed(); } catch { }
+                try { if (!isIma) s.ThicknessCell.MakeSolveFixed(); } catch { }
+                try { if (!isIma) s.MaterialCell.MakeSolveFixed(); } catch { }
+                try { s.ConicCell.MakeSolveFixed(); } catch { }
+
+                string wantType = GetStr(row, "type", "Standard");
+                try
+                {
+                    if (s.Type.ToString() != wantType)
+                    {
+                        SurfaceType st = ParseSurfaceType(wantType);
+                        s.ChangeType(s.GetSurfaceTypeSettings(st));
+                    }
+                }
+                catch { }
+
+                if (GetBool(row, "is_stop", false))
+                {
+                    try { s.IsStop = true; } catch { }
+                }
+                try { s.Comment = GetStr(row, "comment", ""); } catch { }
+                try { s.Radius = DecodeOpticDouble(row.ContainsKey("radius") ? row["radius"] : "Inf", true); } catch { }
+                if (!isIma)
+                {
+                    try { s.Thickness = DecodeOpticDouble(row.ContainsKey("thickness") ? row["thickness"] : 0.0, false); } catch { }
+                    try { s.Material = GetStr(row, "material", ""); } catch { }
+                }
+                try { s.Conic = DecodeOpticDouble(row.ContainsKey("conic") ? row["conic"] : 0.0, false); } catch { }
+                try { s.Coating = GetStr(row, "coating", ""); } catch { }
+
+                string sdSolve = GetStr(row, "semi_solve", "Automatic");
+                if (sdSolve == "Fixed" && row.ContainsKey("semi"))
+                {
+                    try { s.SemiDiameter = DecodeOpticDouble(row["semi"], false); } catch { }
+                }
+                else
+                {
+                    RestoreCellSolve(s.SemiDiameterCell, "Automatic");
+                }
+
+                string msdSolve = GetStr(row, "mech_semi_solve", "Automatic");
+                if (msdSolve == "Fixed" && row.ContainsKey("mech_semi"))
+                {
+                    try { s.MechanicalSemiDiameter = DecodeOpticDouble(row["mech_semi"], false); } catch { }
+                }
+                else
+                {
+                    RestoreCellSolve(s.MechanicalSemiDiameterCell, "Automatic");
+                }
+
+                // Clear active Par0..Par12 then apply saved values
+                for (int k = 0; k <= 12; k++)
+                {
+                    try
+                    {
+                        IEditorCell cell = s.GetSurfaceCell(ParIndexToColumn(k));
+                        if (cell != null && cell.IsActive)
+                        {
+                            cell.MakeSolveFixed();
+                            cell.DoubleValue = 0.0;
+                        }
+                    }
+                    catch { }
+                }
+                foreach (object pObj in GetList(row, "pars"))
+                {
+                    var pd = pObj as Dictionary<string, object>;
+                    if (pd == null) continue;
+                    int k = Convert.ToInt32(pd["idx"], CultureInfo.InvariantCulture);
+                    try
+                    {
+                        IEditorCell cell = s.GetSurfaceCell(ParIndexToColumn(k));
+                        if (cell == null || !cell.IsActive) continue;
+                        cell.DoubleValue = DecodeOpticDouble(pd["val"], false);
+                        RestoreCellSolve(cell, GetStr(pd, "solve", "Fixed"));
+                    }
+                    catch { }
+                }
+
+                // Re-apply cell solves last
+                RestoreCellSolve(s.RadiusCell, GetStr(row, "radius_solve", "Fixed"));
+                if (!isIma)
+                {
+                    RestoreCellSolve(s.ThicknessCell, GetStr(row, "thickness_solve", "Fixed"));
+                    RestoreCellSolve(s.MaterialCell, GetStr(row, "material_solve", "Fixed"));
+                }
+                RestoreCellSolve(s.ConicCell, GetStr(row, "conic_solve", "Fixed"));
+            }
+
+            // Restore Aperture
+            try
+            {
+                string apType = GetStr(snap, "aperture_type", "");
+                if (!string.IsNullOrEmpty(apType))
+                    oss.SystemData.Aperture.ApertureType = ParseApertureType(apType);
+                if (snap.ContainsKey("aperture_value") && snap["aperture_value"] != null)
+                    oss.SystemData.Aperture.ApertureValue = Convert.ToDouble(snap["aperture_value"], CultureInfo.InvariantCulture);
+            }
+            catch { }
+
+            // Restore Fields
+            try
+            {
+                IFields flds = oss.SystemData.Fields;
+                string ft = GetStr(snap, "field_type", "");
+                if (!string.IsNullOrEmpty(ft)) flds.SetFieldType(ParseFieldType(ft));
+                IList fl = GetList(snap, "fields");
+                if (fl.Count > 0)
+                {
+                    while (flds.NumberOfFields > 1) flds.RemoveField(flds.NumberOfFields);
+                    var f0 = fl[0] as Dictionary<string, object>;
+                    if (f0 != null)
+                    {
+                        IField first = flds.GetField(1);
+                        first.X = Convert.ToDouble(f0["x"], CultureInfo.InvariantCulture);
+                        first.Y = Convert.ToDouble(f0["y"], CultureInfo.InvariantCulture);
+                        first.Weight = Convert.ToDouble(f0["w"], CultureInfo.InvariantCulture);
+                    }
+                    for (int i = 1; i < fl.Count; i++)
+                    {
+                        var fd = fl[i] as Dictionary<string, object>;
+                        if (fd == null) continue;
+                        flds.AddField(
+                            Convert.ToDouble(fd["x"], CultureInfo.InvariantCulture),
+                            Convert.ToDouble(fd["y"], CultureInfo.InvariantCulture),
+                            Convert.ToDouble(fd["w"], CultureInfo.InvariantCulture));
+                    }
+                }
+            }
+            catch { }
+
+            // Restore Wavelengths
+            try
+            {
+                IWavelengths wls = oss.SystemData.Wavelengths;
+                IList wlList = GetList(snap, "wavelengths");
+                if (wlList.Count > 0)
+                {
+                    while (wls.NumberOfWavelengths > 1) wls.RemoveWavelength(wls.NumberOfWavelengths);
+                    int primaryIdx = 1;
+                    var w0 = wlList[0] as Dictionary<string, object>;
+                    if (w0 != null)
+                    {
+                        IWavelength first = wls.GetWavelength(1);
+                        first.Wavelength = Convert.ToDouble(w0["wl"], CultureInfo.InvariantCulture);
+                        first.Weight = Convert.ToDouble(w0["w"], CultureInfo.InvariantCulture);
+                        if (GetBool(w0, "primary", false)) primaryIdx = 1;
+                    }
+                    for (int i = 1; i < wlList.Count; i++)
+                    {
+                        var wd = wlList[i] as Dictionary<string, object>;
+                        if (wd == null) continue;
+                        wls.AddWavelength(
+                            Convert.ToDouble(wd["wl"], CultureInfo.InvariantCulture),
+                            Convert.ToDouble(wd["w"], CultureInfo.InvariantCulture));
+                        if (GetBool(wd, "primary", false)) primaryIdx = i + 1;
+                    }
+                    try { wls.GetWavelength(primaryIdx).MakePrimary(); } catch { }
+                }
+            }
+            catch { }
+
+            // Restore MFE
+            try
+            {
+                IMeritFunctionEditor mfe = oss.MFE;
+                IList mfeList = GetList(snap, "mfe");
+                if (mfe.NumberOfOperands > 0)
+                    mfe.RemoveOperandsAt(1, mfe.NumberOfOperands);
+                MeritColumn[] paramCols = new[] {
+                    MeritColumn.Param1, MeritColumn.Param2, MeritColumn.Param3, MeritColumn.Param4,
+                    MeritColumn.Param5, MeritColumn.Param6, MeritColumn.Param7, MeritColumn.Param8
+                };
+                for (int i = 0; i < mfeList.Count; i++)
+                {
+                    var op = mfeList[i] as Dictionary<string, object>;
+                    if (op == null) continue;
+                    IMFERow r = (i == 0 && mfe.NumberOfOperands >= 1) ? mfe.GetOperandAt(1) : mfe.AddOperand();
+                    string tname = GetStr(op, "type", "BLNK");
+                    try
+                    {
+                        MeritOperandType mt = (MeritOperandType)Enum.Parse(typeof(MeritOperandType), tname, true);
+                        r.ChangeType(mt);
+                    }
+                    catch { continue; }
+                    try { r.Target = DecodeOpticDouble(op["target"], false); } catch { }
+                    try { r.Weight = DecodeOpticDouble(op["weight"], false); } catch { }
+                    foreach (object po in GetList(op, "p"))
+                    {
+                        var pd = po as Dictionary<string, object>;
+                        if (pd == null) continue;
+                        int k = Convert.ToInt32(pd["k"], CultureInfo.InvariantCulture);
+                        if (k < 0 || k >= paramCols.Length) continue;
+                        string dt = GetStr(pd, "dt", "");
+                        try
+                        {
+                            IEditorCell c = r.GetOperandCell(paramCols[k]);
+                            if (c == null || !c.IsActive) continue;
+                            if (dt == "I") c.IntegerValue = Convert.ToInt32(pd["v"], CultureInfo.InvariantCulture);
+                            else if (dt == "D") c.DoubleValue = DecodeOpticDouble(pd["v"], false);
+                            else if (dt == "S") c.Value = Convert.ToString(pd["v"], CultureInfo.InvariantCulture) ?? "";
+                        }
+                        catch { }
+                    }
+                }
+            }
+            catch { }
+
+            return new Dictionary<string, object>
+            {
+                { "restored", true },
+                { "现在", ReadLdeCore(oss) }
+            };
+        }
+
         private static Dictionary<string, object> BackupCore(IOpticalSystem oss, string path)
         {
             string dir = Path.GetDirectoryName(path);
@@ -910,13 +1371,10 @@ namespace ZemaxBridge
 
         private static Dictionary<string, object> EditZemaxCore(IOpticalSystem oss, Dictionary<string, object> p)
         {
-            string backupPath = GetStr(p, "backup_path", "");
-            if (!string.IsNullOrEmpty(backupPath))
-            {
-                string dir = Path.GetDirectoryName(backupPath);
-                if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-                oss.SaveAs(backupPath);
-            }
+            // Capture lossless in-memory snapshot BEFORE editing (never calls SaveAs, never pollutes Recent Files!)
+            Dictionary<string, object> preSnapshot = GetBool(p, "capture_snapshot", false)
+                ? CaptureSnapshotCore(oss)
+                : null;
 
             var sysd = new Dictionary<string, object>();
             var inserted = new List<int>();
@@ -1206,6 +1664,7 @@ namespace ZemaxBridge
                 { "改完之后", ReadLdeCore(oss) }
             };
             if (sysd.Count > 0) resp["系统设置改动"] = sysd;
+            if (preSnapshot != null) resp["pre_snapshot"] = preSnapshot;
             return resp;
         }
 
@@ -1237,13 +1696,9 @@ namespace ZemaxBridge
 
         private static Dictionary<string, object> RunOptimizeCore(IOpticalSystem oss, Dictionary<string, object> p)
         {
-            string backupPath = GetStr(p, "backup_path", "");
-            if (!string.IsNullOrEmpty(backupPath))
-            {
-                string dir = Path.GetDirectoryName(backupPath);
-                if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-                oss.SaveAs(backupPath);
-            }
+            Dictionary<string, object> preSnapshot = GetBool(p, "capture_snapshot", false)
+                ? CaptureSnapshotCore(oss)
+                : null;
 
             var made = new List<object>();
             foreach (object item in GetList(p, "variables"))
@@ -1354,6 +1809,7 @@ namespace ZemaxBridge
                     "焦距从 {0:F2} 漂到 {1:F2} mm:评价函数里没有约束焦距的操作数(加个 EFFL 目标 100 再优化)",
                     eflBefore.Value, eflAfter.Value);
             }
+            if (preSnapshot != null) resp["pre_snapshot"] = preSnapshot;
             return resp;
         }
 
