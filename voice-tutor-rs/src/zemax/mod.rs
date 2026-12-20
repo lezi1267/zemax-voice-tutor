@@ -314,6 +314,7 @@ impl ZemaxManager {
             "read_merit" => self.tool_read_merit().await,
             "run_analysis" => self.tool_run_analysis(args).await,
             "open_analysis" => self.tool_open_analysis(args).await,
+            "close_analysis" => self.tool_close_analysis(args).await,
             "edit_zemax" => self.tool_edit_zemax(args).await,
             "restore_lens" => self.tool_restore_lens(args).await,
             "run_optimize" => self.tool_run_optimize(args).await,
@@ -549,7 +550,8 @@ impl ZemaxManager {
 
     async fn tool_open_analysis(&self, args: &Value) -> Value {
         let name = args["name"].as_str().unwrap_or("").trim();
-        let reuse = args["复用已有"].as_bool().unwrap_or(true);
+        // Always reuse existing same-type analysis window unless explicitly asked via 强制新开=true
+        let force_new = args["强制新开"].as_bool().unwrap_or(false);
         if let Err(e) = self.ensure_connected(Duration::from_secs(25)).await {
             return json!({ "error": e.to_string() });
         }
@@ -567,7 +569,7 @@ impl ZemaxManager {
         match self
             .rpc_raw(
                 "open_analysis",
-                json!({ "analysis": target, "reuse": reuse }),
+                json!({ "analysis": target, "force_new": force_new }),
                 Duration::from_secs(60),
             )
             .await
@@ -579,6 +581,7 @@ impl ZemaxManager {
                 out.insert("已打开分析".to_string(), json!(v["analysis"]));
                 out.insert("窗口标题".to_string(), json!(v["title"]));
                 out.insert("复用已有窗口".to_string(), json!(v["reused"]));
+                out.insert("当前已开分析窗总数".to_string(), json!(v["open_count"]));
                 out.insert("窗口保持打开".to_string(), json!(true));
                 match target.as_str() {
                     "StandardSpot" => {
@@ -628,11 +631,68 @@ impl ZemaxManager {
                         }
                     }
                 }
+                let reused = v["reused"].as_bool().unwrap_or(false);
                 out.insert(
                     "说明".to_string(),
-                    json!("窗口已在 OpticStudio 中打开并保持常驻,不会被自动关闭"),
+                    json!(if reused {
+                        "已直接复用并刷新屏幕上现有的同类分析窗口(未重复新开)"
+                    } else {
+                        "窗口已在 OpticStudio 中打开并保持常驻,不会被自动关闭"
+                    }),
                 );
                 Value::Object(out)
+            }
+            Err(e) => json!({ "error": e.to_string() }),
+        }
+    }
+
+    async fn tool_close_analysis(&self, args: &Value) -> Value {
+        let raw_name = args["name"].as_str().unwrap_or("").trim();
+        if let Err(e) = self.ensure_connected(Duration::from_secs(25)).await {
+            return json!({ "error": e.to_string() });
+        }
+        let low = raw_name.to_lowercase();
+        let is_all = raw_name.is_empty()
+            || matches!(
+                low.as_str(),
+                "all" | "*" | "全部" | "所有" | "全部窗口" | "所有窗口" | "所有分析" | "所有分析窗口" | "全部关闭" | "全关"
+            );
+
+        let params = if is_all {
+            json!({ "analysis": "", "close_all": true })
+        } else {
+            let names = match self.list_analyses().await {
+                Ok(n) => n,
+                Err(e) => return json!({ "error": e.to_string() }),
+            };
+            let (target, cands) = parsers::resolve_analysis_name(raw_name, &names);
+            let Some(target) = target else {
+                return json!({
+                    "error": format!("没认出要关闭的分析窗口名「{raw_name}」,想全关请填 全部"),
+                    "可选分析": cands.into_iter().take(30).collect::<Vec<_>>()
+                });
+            };
+            json!({ "analysis": target, "close_all": false })
+        };
+
+        match self
+            .rpc_raw("close_analysis", params, Duration::from_secs(25))
+            .await
+        {
+            Ok(v) => {
+                let closed_count = v["closed_count"].as_u64().unwrap_or(0);
+                json!({
+                    "ok": true,
+                    "已关闭数量": closed_count,
+                    "已关闭窗口": v["closed"],
+                    "剩余打开数量": v["remaining_count"],
+                    "剩余窗口": v["remaining_windows"],
+                    "说明": if closed_count > 0 {
+                        format!("已关闭 {closed_count} 个 OpticStudio 分析窗口")
+                    } else {
+                        "当前没有匹配的可关闭分析窗口".to_string()
+                    }
+                })
             }
             Err(e) => json!({ "error": e.to_string() }),
         }
@@ -1028,10 +1088,18 @@ impl ZemaxManager {
             ),
             tool_schema(
                 "open_analysis",
-                "在 OpticStudio 界面中真正打开并保持常驻显示某个分析或布局窗口(不会自动关闭!),同时返回关键数值摘要。凡是学生说'打开点列图/MTF曲线图/2D布局/3D布局/光扇图/OPD/场曲畸变/赛德尔图/惠更斯PSF给我看看'时,必须调用本工具,严禁用 read_analysis/read_mtf 代替(那两个是后台读数会自动关窗)。",
+                "在 OpticStudio 中打开并保持常驻显示某个分析或布局窗口(不会闪关),同时返回关键数值摘要。默认始终复用并刷新已打开的同类窗口(避免屏幕上堆满重复窗口);只有学生明确要求另开对比窗时才设 强制新开=true。",
                 json!({
                     "name": { "type": "string", "description": "要打开的窗口名,如 点列图、MTF曲线图、2D布局、3D布局、实体模型、光扇图、光程差、场曲畸变、轴向色差、赛德尔图、波前图、惠更斯PSF、玻璃图" },
-                    "复用已有": { "type": "boolean", "description": "若同名窗口已打开是否直接刷新复用,默认 true;填 false 强制新开一个窗口" }
+                    "强制新开": { "type": "boolean", "description": "极少使用!默认 false 始终复用已有同类窗口;严禁擅自填 true,仅学生明确要求'再新开一个对比窗口'时才填 true" }
+                }),
+                &["name"],
+            ),
+            tool_schema(
+                "close_analysis",
+                "关闭 OpticStudio 中已打开的分析/布局窗口。学生说'把点列图关了/关掉MTF窗口/把之前的窗口全关掉/清一下窗口'时调用。",
+                json!({
+                    "name": { "type": "string", "description": "要关闭的窗口名(如 点列图、MTF曲线图、3D布局),或填 全部 关闭所有已打开的分析窗口" }
                 }),
                 &["name"],
             ),
@@ -1201,7 +1269,7 @@ mod tests {
     fn test_tool_pruning_when_zemax_disabled() {
         let full = ZemaxManager::tool_schemas(true);
         let pruned = ZemaxManager::tool_schemas(false);
-        assert_eq!(full.len(), 16);
+        assert_eq!(full.len(), 17);
         assert_eq!(pruned.len(), 2); // read_screen + look_screen only
     }
 }

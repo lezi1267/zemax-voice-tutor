@@ -131,6 +131,8 @@ pub struct SpeechSegmenter {
     echo_bleed_ema: f32,
     /// Track transitions from speaking -> silent to cleanly reset Silero RNN hidden state
     was_bot_speaking: bool,
+    /// Allow one 32ms consonant-dip grace frame during voice onset so barge-in isn't reset mid-syllable
+    onset_grace_used: bool,
     /// Rate-limit near-miss diagnostic logs
     last_diag_log: Instant,
 }
@@ -154,6 +156,7 @@ impl SpeechSegmenter {
             warmup_chunks: 5,
             echo_bleed_ema: 0.0,
             was_bot_speaking: false,
+            onset_grace_used: false,
             last_diag_log: Instant::now(),
         }
     }
@@ -171,6 +174,7 @@ impl SpeechSegmenter {
         self.consec_silence = 0;
         self.echo_bleed_ema = 0.0;
         self.was_bot_speaking = false;
+        self.onset_grace_used = false;
         self.vad.reset();
     }
 
@@ -221,28 +225,21 @@ impl SpeechSegmenter {
             if self.was_bot_speaking && !bot_speaking && !self.in_speech {
                 self.vad.reset();
                 self.consec_speech = 0;
+                self.onset_grace_used = false;
             }
             self.was_bot_speaking = bot_speaking;
 
-            if bot_speaking {
-                if !self.in_speech && rms < 0.030 {
-                    let alpha = if self.echo_bleed_ema == 0.0 { 0.35 } else { 0.08 };
-                    self.echo_bleed_ema = self.echo_bleed_ema * (1.0 - alpha) + rms * alpha;
-                }
-            } else {
-                self.echo_bleed_ema *= 0.94;
-            }
-
-            let (eff_conf, eff_vol, req_start) = if bot_speaking && echo_guard {
-                // On USB/headset mics echo_bleed_ema is ~0.0008 -> threshold stays ~0.0038 (effortless barge-in).
-                // On open speakers, adapts just above real speaker bleed (1.30x) and caps at 0.022.
-                let adaptive_vol = (self.min_volume * 1.4)
-                    .max(self.echo_bleed_ema * 1.30)
-                    .min(0.022);
-                (self.confidence.max(0.64), adaptive_vol, 3usize)
-            } else {
-                (self.confidence, self.min_volume, self.start_chunks)
-            };
+            let (eff_conf, eff_vol, req_start) = update_bleed_and_thresholds(
+                bot_speaking,
+                echo_guard,
+                self.in_speech,
+                rms,
+                prob,
+                self.min_volume,
+                self.confidence,
+                self.start_chunks,
+                &mut self.echo_bleed_ema,
+            );
 
             let is_voice = prob >= eff_conf && rms >= eff_vol;
 
@@ -256,6 +253,7 @@ impl SpeechSegmenter {
 
                 if is_voice {
                     self.consec_speech += 1;
+                    self.onset_grace_used = false;
                     if self.consec_speech >= req_start {
                         self.in_speech = true;
                         self.consec_silence = 0;
@@ -270,6 +268,13 @@ impl SpeechSegmenter {
                         );
                         events.push(VadEvent::SpeechStart);
                     }
+                } else if self.consec_speech > 0
+                    && !self.onset_grace_used
+                    && prob >= 0.35
+                    && rms >= self.min_volume
+                {
+                    // Brief single-frame consonant dip during speech onset: hold counter once
+                    self.onset_grace_used = true;
                 } else {
                     if prob >= 0.45 && self.last_diag_log.elapsed().as_secs() >= 3 {
                         self.last_diag_log = Instant::now();
@@ -279,6 +284,7 @@ impl SpeechSegmenter {
                         );
                     }
                     self.consec_speech = 0;
+                    self.onset_grace_used = false;
                 }
             } else {
                 self.speech_buf.extend_from_slice(&chunk);
@@ -310,5 +316,68 @@ impl SpeechSegmenter {
         }
 
         events
+    }
+}
+
+/// Adaptive Echo Guard threshold calculator:
+/// - Updates `echo_bleed_ema` ONLY on non-speech low-RMS chunks (`prob < 0.25 && rms < 0.015`)
+///   so the user's own voice onset or desk thumps NEVER poison the barge-in volume floor.
+/// - During playback (`bot_speaking && echo_guard`), requires 2 frames (~64ms) at `prob >= 0.54`
+///   and an adaptive RMS floor capped at `0.009` for instant, reliable voice barge-in.
+fn update_bleed_and_thresholds(
+    bot_speaking: bool,
+    echo_guard: bool,
+    in_speech: bool,
+    rms: f32,
+    prob: f32,
+    min_volume: f32,
+    confidence: f32,
+    start_chunks: usize,
+    echo_bleed_ema: &mut f32,
+) -> (f32, f32, usize) {
+    if bot_speaking {
+        if !in_speech && prob < 0.25 && rms < 0.015 {
+            let alpha = if *echo_bleed_ema == 0.0 { 0.25 } else { 0.06 };
+            *echo_bleed_ema = *echo_bleed_ema * (1.0 - alpha) + rms * alpha;
+        }
+    } else {
+        *echo_bleed_ema *= 0.92;
+    }
+
+    if bot_speaking && echo_guard {
+        let adaptive_vol = (min_volume * 1.25)
+            .max(*echo_bleed_ema * 1.15)
+            .min(0.009);
+        (confidence.max(0.54), adaptive_vol, 2usize)
+    } else {
+        (confidence, min_volume, start_chunks)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_echo_bleed_never_poisoned_by_user_voice_or_clicks() {
+        let mut ema = 0.001_f32;
+        // User voice onset frames (prob=0.52, rms=0.025) must NOT raise bleed EMA
+        for _ in 0..20 {
+            let (conf, vol, req) = update_bleed_and_thresholds(
+                true, true, false, 0.025, 0.52, 0.0025, 0.50, 2, &mut ema,
+            );
+            assert!((conf - 0.54).abs() < 1e-6);
+            assert_eq!(req, 2);
+            assert!(vol <= 0.004, "bleed vol got poisoned to {vol}");
+        }
+        assert!((ema - 0.001).abs() < 1e-6);
+
+        // Even heavy continuous non-speech speaker bleed caps vol <= 0.009 so normal voice (0.015+) always barges in
+        for _ in 0..100 {
+            let (_, vol, _) = update_bleed_and_thresholds(
+                true, true, false, 0.014, 0.02, 0.0025, 0.50, 2, &mut ema,
+            );
+            assert!(vol <= 0.009 + 1e-6, "adaptive_vol exceeded cap: {vol}");
+        }
     }
 }

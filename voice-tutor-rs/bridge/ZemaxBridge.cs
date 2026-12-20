@@ -204,7 +204,9 @@ namespace ZemaxBridge
                 case "run_analysis_raw":
                     return RunAnalysisRawCore(EnsureSystem(), GetStr(p, "analysis", ""), GetBool(p, "keep_open", false));
                 case "open_analysis":
-                    return OpenAnalysisCore(EnsureSystem(), GetStr(p, "analysis", ""), GetBool(p, "reuse", true));
+                    return OpenAnalysisCore(EnsureSystem(), GetStr(p, "analysis", ""), GetBool(p, "force_new", false));
+                case "close_analysis":
+                    return CloseAnalysisCore(EnsureSystem(), GetStr(p, "analysis", ""), GetBool(p, "close_all", false));
                 case "read_merit":
                     return ReadMeritCore(EnsureSystem());
                 case "backup":
@@ -601,13 +603,45 @@ namespace ZemaxBridge
             };
         }
 
-        private static Dictionary<string, object> OpenAnalysisCore(IOpticalSystem oss, string name, bool reuseExisting)
+        private static List<Dictionary<string, object>> SnapshotOpenAnalyses(IOpticalSystem oss)
+        {
+            var list = new List<Dictionary<string, object>>();
+            try
+            {
+                int count = oss.Analyses.NumberOfAnalyses;
+                for (int i = 1; i <= count; i++)
+                {
+                    try
+                    {
+                        IA_ a = oss.Analyses.Get_AnalysisAtIndex(i);
+                        if (a == null) continue;
+                        string t = "";
+                        try { t = a.Title ?? ""; } catch { }
+                        string kind = "";
+                        try { kind = a.AnalysisType.ToString(); } catch { }
+                        list.Add(new Dictionary<string, object>
+                        {
+                            { "index", i },
+                            { "analysis", kind },
+                            { "title", string.IsNullOrWhiteSpace(t) ? kind : t.Trim() }
+                        });
+                    }
+                    catch { }
+                }
+            }
+            catch { }
+            return list;
+        }
+
+        private static Dictionary<string, object> OpenAnalysisCore(IOpticalSystem oss, string name, bool forceNew)
         {
             AnalysisIDM aid = (AnalysisIDM)Enum.Parse(typeof(AnalysisIDM), name, true);
             IA_ target = null;
             bool reused = false;
 
-            if (reuseExisting)
+            // Default behavior: ALWAYS reuse an already-open analysis window of the same type
+            // unless forceNew == true is explicitly requested.
+            if (!forceNew)
             {
                 try
                 {
@@ -655,13 +689,90 @@ namespace ZemaxBridge
             catch { }
 
             string text = TryExtractAnalysisText(target);
+            int openCount = 0;
+            try { openCount = oss.Analyses.NumberOfAnalyses; } catch { }
             return new Dictionary<string, object>
             {
                 { "analysis", aid.ToString() },
                 { "title", title },
                 { "reused", reused },
                 { "kept_open", true },
+                { "open_count", openCount },
                 { "text", text }
+            };
+        }
+
+        private static Dictionary<string, object> CloseAnalysisCore(IOpticalSystem oss, string name, bool closeAll)
+        {
+            var closed = new List<string>();
+            int totalBefore = 0;
+            try { totalBefore = oss.Analyses.NumberOfAnalyses; } catch { }
+
+            if (closeAll || string.IsNullOrWhiteSpace(name))
+            {
+                // Iterate backwards (1-based index in ZOS-API) so closing never shifts lower indices
+                for (int i = totalBefore; i >= 1; i--)
+                {
+                    try
+                    {
+                        IA_ a = oss.Analyses.Get_AnalysisAtIndex(i);
+                        string label = "#" + i;
+                        if (a != null)
+                        {
+                            try
+                            {
+                                string title = a.Title;
+                                label = string.IsNullOrWhiteSpace(title) ? a.AnalysisType.ToString() : title.Trim();
+                            }
+                            catch { }
+                        }
+                        bool ok = false;
+                        try { ok = oss.Analyses.CloseAnalysis(i); } catch { }
+                        if (!ok && a != null)
+                        {
+                            try { a.Close(); ok = true; } catch { }
+                        }
+                        if (ok) closed.Add(label);
+                    }
+                    catch { }
+                }
+            }
+            else
+            {
+                AnalysisIDM aid = (AnalysisIDM)Enum.Parse(typeof(AnalysisIDM), name, true);
+                for (int i = totalBefore; i >= 1; i--)
+                {
+                    try
+                    {
+                        IA_ a = oss.Analyses.Get_AnalysisAtIndex(i);
+                        if (a == null) continue;
+                        if (a.AnalysisType != aid) continue;
+                        string label = aid.ToString();
+                        try
+                        {
+                            if (!string.IsNullOrWhiteSpace(a.Title))
+                                label = a.Title.Trim();
+                        }
+                        catch { }
+                        bool ok = false;
+                        try { ok = oss.Analyses.CloseAnalysis(i); } catch { }
+                        if (!ok)
+                        {
+                            try { a.Close(); ok = true; } catch { }
+                        }
+                        if (ok) closed.Add(label);
+                    }
+                    catch { }
+                }
+            }
+
+            var remaining = SnapshotOpenAnalyses(oss);
+            return new Dictionary<string, object>
+            {
+                { "closed_count", closed.Count },
+                { "closed", closed },
+                { "remaining_count", remaining.Count },
+                { "remaining_windows", remaining }
             };
         }
 
@@ -1005,6 +1116,7 @@ namespace ZemaxBridge
                         if (int.TryParse(kClean, out pidx) && pidx >= 0 && pidx <= 12 && kv.Value != null)
                         {
                             IEditorCell cell = s.GetSurfaceCell(ParIndexToColumn(pidx));
+                            if (cell == null || !cell.IsActive) continue;
                             double before = cell.DoubleValue;
                             cell.DoubleValue = Convert.ToDouble(kv.Value, CultureInfo.InvariantCulture);
                             changes["Par" + pidx] = before + " → " + cell.DoubleValue;

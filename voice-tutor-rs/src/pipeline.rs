@@ -852,8 +852,9 @@ impl VoiceTutorEngine {
             ctx.compact_if_needed();
         }
 
-        // Up to 8 tool-calling rounds per user utterance
-        for round in 0..8 {
+        // Up to 12 rounds per user utterance; final round withholds tools to guarantee a spoken reply
+        const MAX_ROUNDS: usize = 12;
+        for round in 0..MAX_ROUNDS {
             if self.audio_state.current_gen() != gen {
                 return;
             }
@@ -932,7 +933,11 @@ impl VoiceTutorEngine {
                 }
             }));
 
-            let tools_slice: &[Value] = if is_greeting { &[] } else { &all_tools };
+            let tools_slice: &[Value] = if is_greeting || round + 1 == MAX_ROUNDS {
+                &[]
+            } else {
+                &all_tools
+            };
             info!(
                 "LLM 请求开始: round={} msgs={} tools={}",
                 round,
@@ -1099,6 +1104,7 @@ fn tool_status_label(name: &str) -> &'static str {
         "read_merit" => "正在读取评价函数…",
         "run_analysis" => "正在运行 OpticStudio 分析…",
         "open_analysis" => "正在 OpticStudio 中打开分析窗口…",
+        "close_analysis" => "正在关闭 OpticStudio 分析窗口…",
         "edit_zemax" => "正在修改镜头(已自动备份)…",
         "restore_lens" => "正在恢复备份镜头…",
         "run_optimize" => "正在执行本地优化…",
