@@ -208,15 +208,17 @@ impl AppConfig {
             .unwrap_or_else(|| app_dir.clone());
 
         // Load .env (shared_dir first, then app_dir overrides if present)
+        // Uses a Windows-friendly parser so unquoted paths (`D:\...`) and spaces (`Chinese (Mandarin)_Soft_Girl`)
+        // never fail or get mangled like strict POSIX dotenv parsers.
         let mut env_source = None;
         let shared_env = shared_dir.join(".env");
         if shared_env.is_file() {
-            let _ = dotenvy::from_path_override(&shared_env);
+            load_env_file_override(&shared_env);
             env_source = Some(shared_env);
         }
         let local_env = app_dir.join(".env");
         if local_env.is_file() && Some(&local_env) != env_source.as_ref() {
-            let _ = dotenvy::from_path_override(&local_env);
+            load_env_file_override(&local_env);
             env_source = Some(local_env);
         }
 
@@ -472,4 +474,60 @@ fn env_pos_f64(key: &str, default: f64) -> f64 {
         .and_then(|v| v.trim().parse::<f64>().ok())
         .filter(|v| v.is_finite() && *v > 0.0)
         .unwrap_or(default)
+}
+
+fn parse_env_pairs(content: &str) -> Vec<(String, String)> {
+    let mut pairs = Vec::new();
+    for raw_line in content.lines() {
+        let line = raw_line.trim().trim_start_matches('\u{feff}');
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let line = line.strip_prefix("export ").map(|s| s.trim()).unwrap_or(line);
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        if key.is_empty() {
+            continue;
+        }
+        let mut val = v.trim();
+        if val.len() >= 2
+            && ((val.starts_with('"') && val.ends_with('"'))
+                || (val.starts_with('\'') && val.ends_with('\'')))
+        {
+            val = &val[1..val.len() - 1];
+        }
+        pairs.push((key.to_string(), val.to_string()));
+    }
+    pairs
+}
+
+fn load_env_file_override(path: &Path) {
+    if let Ok(content) = std::fs::read_to_string(path) {
+        for (k, v) in parse_env_pairs(&content) {
+            // SAFETY: called single-threaded during startup config initialization.
+            unsafe {
+                env::set_var(k, v);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_windows_env_parser_preserves_backslashes_and_spaces() {
+        let sample = "\u{feff}# comment\n\
+            SENSEVOICE_CACHE_DIR=C:\\Models\\sensevoice-onnx\n\
+            MINIMAX_VOICE=Chinese (Mandarin)_Soft_Girl\n\
+            QUOTED=\"hello world\"\n";
+        let pairs = parse_env_pairs(sample);
+        assert_eq!(pairs.len(), 3);
+        assert_eq!(pairs[0], ("SENSEVOICE_CACHE_DIR".into(), r"C:\Models\sensevoice-onnx".into()));
+        assert_eq!(pairs[1], ("MINIMAX_VOICE".into(), "Chinese (Mandarin)_Soft_Girl".into()));
+        assert_eq!(pairs[2], ("QUOTED".into(), "hello world".into()));
+    }
 }
