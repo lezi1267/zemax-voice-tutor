@@ -1,0 +1,27 @@
+# Build & cache outputs
+/target/
+/_draft/
+*.exe
+*.dll
+*.pdb
+
+# Models & audio artifacts (keep GitHub repo lightweight)
+/models/
+*.onnx
+*.pt
+*.wav
+*.mp3
+*.zmx
+*.ZDA
+
+# Secrets, local credentials & user state (NEVER commit!)
+.env
+.env.*
+!.env.example
+.workbuddy*.json
+.wb-*.txt
+.wb_decrypt_*.mjs
+progress.json
+progress.json.bak
+progress.tmp
+/data/

@@ -1,0 +1,255 @@
+mod audio;
+mod config;
+mod knowledge;
+mod latency;
+mod lessons;
+mod llm;
+mod pipeline;
+mod text_clean;
+mod tts;
+mod ui;
+mod zemax;
+
+use anyhow::Result;
+use std::path::PathBuf;
+use std::time::Instant;
+use tracing::info;
+
+use crate::config::AppConfig;
+
+fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .with_target(false)
+        .init();
+
+    zemax::win32_fix::set_dpi_aware();
+
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(flag) = args.get(1).map(|s| s.as_str()) {
+        match flag {
+            "--self-check" => return run_self_check(),
+            "--bench-stt" => {
+                let cfg = AppConfig::load()?;
+                let wav = args
+                    .get(2)
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| cfg.model_cache_dir.join("zh.wav"));
+                return run_bench_stt(&wav);
+            }
+            "--bench-kb" => {
+                let q = args
+                    .get(2)
+                    .map(|s| s.as_str())
+                    .unwrap_or("为什么双胶合透镜能消色差");
+                return run_bench_kb(q);
+            }
+            "--bench-ocr" => return run_bench_ocr(),
+            "--help" | "-h" => {
+                println!(
+                    "voice-tutor-rs — Zemax OpticStudio 全双工语音助教 (Rust 版)\n\
+                     用法:\n\
+                       voice-tutor-rs                 启动桌面语音助教界面\n\
+                       voice-tutor-rs --self-check    运行离线全链路自检\n\
+                       voice-tutor-rs --bench-stt [wav] 基准测试本地 SenseVoice ONNX 识别\n\
+                       voice-tutor-rs --bench-kb [q]  基准测试混合知识库检索\n\
+                       voice-tutor-rs --bench-ocr     基准测试 Win32 截屏 + WinRT OCR"
+                );
+                return Ok(());
+            }
+            _ => {}
+        }
+    }
+
+    // Single-instance guard so double-clicking never launches two competing mic/Zemax instances
+    let _single_instance = acquire_single_instance_mutex();
+
+    let cfg = AppConfig::load()?;
+    info!(
+        "voice-tutor-rs 启动: backend={} tts={} zemax={} data={}",
+        cfg.backend_summary(),
+        cfg.tts_summary(),
+        cfg.zemax_enabled,
+        cfg.data_dir.display()
+    );
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_name("vt-async")
+        .build()?;
+    let rt_handle = rt.handle().clone();
+
+    let (ui_state, cmd_tx) = pipeline::VoiceTutorEngine::start(cfg, &rt_handle);
+
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("voice-tutor-rs · Zemax 光学设计助教")
+            .with_inner_size([470.0, 680.0])
+            .with_position([24.0, 72.0])
+            .with_always_on_top()
+            .with_drag_and_drop(true),
+        ..Default::default()
+    };
+
+    eframe::run_native(
+        "voice-tutor-rs",
+        options,
+        Box::new(move |cc| Ok(Box::new(ui::VoiceTutorApp::new(cc, ui_state, cmd_tx, rt_handle)))),
+    )
+    .map_err(|e| anyhow::anyhow!("eframe 启动失败: {e}"))?;
+
+    drop(rt);
+    Ok(())
+}
+
+#[cfg(windows)]
+fn acquire_single_instance_mutex() -> Option<windows::Win32::Foundation::HANDLE> {
+    use windows::core::w;
+    use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+    use windows::Win32::System::Threading::CreateMutexW;
+
+    unsafe {
+        if let Ok(h) = CreateMutexW(None, false, w!(r"Local\ZemaxVoiceTutorRustSingleInstance")) {
+            if GetLastError() == ERROR_ALREADY_EXISTS {
+                eprintln!("voice-tutor-rs 已在运行中(为避免抢占麦克风与 Zemax 连接位,本次启动退出)。");
+                std::process::exit(0);
+            }
+            return Some(h);
+        }
+    }
+    None
+}
+
+#[cfg(not(windows))]
+fn acquire_single_instance_mutex() -> Option<()> {
+    None
+}
+
+fn run_bench_stt(wav: &PathBuf) -> Result<()> {
+    let cfg = AppConfig::load()?;
+    let t0 = Instant::now();
+    let stt = audio::stt::SenseVoiceStt::load(
+        &cfg.sensevoice_model_path(),
+        &cfg.sensevoice_tokens_path(),
+        cfg.ort_dll_path().as_deref(),
+        &cfg.stt_language,
+    )?;
+    let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    let t1 = Instant::now();
+    let text1 = stt.transcribe_wav(wav)?;
+    let run1_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+    let t2 = Instant::now();
+    let text2 = stt.transcribe_wav(wav)?;
+    let run2_ms = t2.elapsed().as_secs_f64() * 1000.0;
+
+    println!(
+        "STT_BENCH wav={} load_ms={:.1} run1_ms={:.1} run2_ms={:.1} text=\"{}\"",
+        wav.display(),
+        load_ms,
+        run1_ms,
+        run2_ms,
+        if text2.is_empty() { text1 } else { text2 }
+    );
+    Ok(())
+}
+
+fn run_bench_kb(query: &str) -> Result<()> {
+    let cfg = AppConfig::load()?;
+    let rt = tokio::runtime::Runtime::new()?;
+    let vision = llm::vision::VisionClient::new(&cfg);
+    let kb = knowledge::KnowledgeBase::new_offline(cfg.knowledge_dir.clone(), vision);
+
+    let t0 = Instant::now();
+    let r1 = rt.block_on(kb.query(query, 3));
+    let cold_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    let t1 = Instant::now();
+    let r2 = rt.block_on(kb.query(query, 3));
+    let warm_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+    let top_src = r2["命中"][0]["来源"].as_str().unwrap_or("(无)");
+    let top_score = r2["命中"][0]["相关度"].as_f64().unwrap_or(0.0);
+    println!(
+        "KB_BENCH cold_ms={:.2} warm_ms={:.2} top_src=\"{}\" score={:.2} hits={}",
+        cold_ms,
+        warm_ms,
+        top_src,
+        top_score,
+        r1["命中"].as_array().map(|a| a.len()).unwrap_or(0)
+    );
+    Ok(())
+}
+
+fn run_bench_ocr() -> Result<()> {
+    let t0 = Instant::now();
+    let grab = zemax::screen::grab_all_screens()?;
+    let grab_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    let t1 = Instant::now();
+    let lines = zemax::ocr::ocr_image(&grab.image)?;
+    let ocr_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+    println!(
+        "OCR_BENCH size={}x{} origin=({},{}) grab_ms={:.1} ocr_ms={:.1} lines={}",
+        grab.image.width(),
+        grab.image.height(),
+        grab.origin_x,
+        grab.origin_y,
+        grab_ms,
+        ocr_ms,
+        lines.len()
+    );
+    Ok(())
+}
+
+fn run_self_check() -> Result<()> {
+    let t_all = Instant::now();
+    let cfg = AppConfig::load()?;
+    println!("[1/6] Config OK: backend={} tts={} zemax={} shared={}",
+        cfg.backend_summary(), cfg.tts_summary(), cfg.zemax_enabled, cfg.shared_dir.display());
+
+    // 2. Silero VAD
+    let vad_path = cfg
+        .silero_vad_path()
+        .ok_or_else(|| anyhow::anyhow!("silero_vad.onnx 未找到"))?;
+    let mut vad = audio::vad::SileroVad::load(&vad_path, cfg.ort_dll_path().as_deref())?;
+    let silence_prob = vad.infer_chunk(&[0.0f32; 512])?;
+    println!("[2/6] Silero VAD ONNX OK: silence_prob={:.4}", silence_prob);
+
+    // 3. SenseVoice ONNX
+    let wav = cfg.model_cache_dir.join("zh.wav");
+    run_bench_stt(&wav)?;
+    println!("[3/6] SenseVoice INT8 ONNX OK");
+
+    // 4. Lessons & Theory Bypass
+    let lm = lessons::LessonManager::new(cfg.lessons_dir.clone(), cfg.progress_path.clone());
+    let avail = lm.list_available_lessons();
+    let segs_101 = lessons::theory_speak::build_lecture_segments(&cfg.lessons_dir, 101);
+    println!(
+        "[4/6] Lessons OK: {} 门课, 第101课播讲段={} 段, 断点/进度={:?}",
+        avail.len(),
+        segs_101.len(),
+        lm.load_progress().done
+    );
+
+    // 5. Knowledge Base on real data/knowledge/*.json
+    run_bench_kb("双胶合消色差阿贝数")?;
+    println!("[5/6] KnowledgeBase OK");
+
+    // 6. Win32 + OCR + Bridge check
+    run_bench_ocr()?;
+    let bridge_ok = cfg.bridge_exe.is_file();
+    let zemax_running = zemax::win32_fix::is_opticstudio_running();
+    println!(
+        "[6/6] Win32/OCR/Bridge OK: bridge_exists={} opticstudio_running={} total_ms={:.1}",
+        bridge_ok,
+        zemax_running,
+        t_all.elapsed().as_secs_f64() * 1000.0
+    );
+    Ok(())
+}
