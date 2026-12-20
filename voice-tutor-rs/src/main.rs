@@ -48,12 +48,14 @@ fn main() -> Result<()> {
                 return run_bench_kb(q);
             }
             "--bench-ocr" => return run_bench_ocr(),
+            "--preview-ui" => return run_preview_ui(&args[2..]),
             "--help" | "-h" => {
                 println!(
                     "voice-tutor-rs — Zemax OpticStudio 全双工语音助教 (Rust 版)\n\
                      用法:\n\
                        voice-tutor-rs                 启动桌面语音助教界面\n\
                        voice-tutor-rs --self-check    运行离线全链路自检\n\
+                       voice-tutor-rs --preview-ui    离线界面预览模式（演示样例，不连麦/不调 API）\n\
                        voice-tutor-rs --bench-stt [wav] 基准测试本地 SenseVoice ONNX 识别\n\
                        voice-tutor-rs --bench-kb [q]  基准测试混合知识库检索\n\
                        voice-tutor-rs --bench-ocr     基准测试 Win32 截屏 + WinRT OCR"
@@ -86,9 +88,12 @@ fn main() -> Result<()> {
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("voice-tutor-rs · Zemax 光学设计助教")
-            .with_inner_size([470.0, 680.0])
-            .with_position([24.0, 72.0])
+            .with_title("Zemax 光学助教 · voice-tutor-rs")
+            .with_icon(std::sync::Arc::new(ui::build_app_icon()))
+            .with_decorations(false)
+            .with_inner_size([486.0, 720.0])
+            .with_min_inner_size([410.0, 520.0])
+            .with_position([28.0, 68.0])
             .with_always_on_top()
             .with_drag_and_drop(true),
         ..Default::default()
@@ -97,11 +102,76 @@ fn main() -> Result<()> {
     eframe::run_native(
         "voice-tutor-rs",
         options,
-        Box::new(move |cc| Ok(Box::new(ui::VoiceTutorApp::new(cc, ui_state, cmd_tx, rt_handle)))),
+        Box::new(move |cc| {
+            Ok(Box::new(ui::VoiceTutorApp::new(
+                cc,
+                ui_state,
+                cmd_tx,
+                Some(rt_handle),
+                false,
+                false,
+                None,
+            )))
+        }),
     )
     .map_err(|e| anyhow::anyhow!("eframe 启动失败: {e}"))?;
 
     drop(rt);
+    Ok(())
+}
+
+fn run_preview_ui(extra_args: &[String]) -> Result<()> {
+    let mut empty = false;
+    let mut show_lessons = false;
+    let mut shot_path: Option<PathBuf> = None;
+
+    let mut i = 0;
+    while i < extra_args.len() {
+        match extra_args[i].as_str() {
+            "empty" => empty = true,
+            "lessons" => show_lessons = true,
+            "--shot" => {
+                if let Some(p) = extra_args.get(i + 1) {
+                    shot_path = Some(PathBuf::from(p));
+                    i += 1;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+
+    let ui_state = std::sync::Arc::new(parking_lot::Mutex::new(ui::build_preview_state(empty)));
+    let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("Zemax 光学助教 · Preview")
+            .with_icon(std::sync::Arc::new(ui::build_app_icon()))
+            .with_decorations(false)
+            .with_inner_size([496.0, 736.0])
+            .with_min_inner_size([410.0, 520.0])
+            .with_position([120.0, 64.0])
+            .with_drag_and_drop(true),
+        ..Default::default()
+    };
+
+    eframe::run_native(
+        "voice-tutor-rs-preview",
+        options,
+        Box::new(move |cc| {
+            Ok(Box::new(ui::VoiceTutorApp::new(
+                cc,
+                ui_state,
+                cmd_tx,
+                None,
+                true,
+                show_lessons,
+                shot_path,
+            )))
+        }),
+    )
+    .map_err(|e| anyhow::anyhow!("preview 启动失败: {e}"))?;
     Ok(())
 }
 

@@ -1,114 +1,181 @@
-# 光学设计助教 · voice-tutor
+<div align="center">
 
-会说话、能听懂、还能直接读你 Zemax 界面的**语音助教**,配 10 课 Zemax OpticStudio 光学设计课件。  
-你对它开口,它听懂、回答、念出来,可以打断;带课时它实时读你的镜头数据、跑分析拿真实数值、  
-在屏幕上指给你点哪里。
+# 光学设计语音助教 · Zemax Voice Tutor
 
-![demo:对话窗里是真实回答,箭头指向 Zemax 的"分析"菜单](demo.gif)
+**会说话、能听懂、能直接读改你 Zemax 镜头的全双工桌面语音助教 · 内置 10 课光学设计实操课件**
 
-下面这段 13 秒是**真录的**:聊天窗里的回答是 GLM 当时生成的,箭头指向的是真实 OpticStudio 窗口的"分析"菜单  
-(录的时候没出声,所以看不到语音那条 —— 听的部分见下面"链路")。
+*A real-time full-duplex AI voice tutor for Zemax OpticStudio (Rust Native & Python editions) with live ZOS-API tools, optical screen guidance, and a 10-lesson curriculum.*
 
-An English-speaking Zemax OpticStudio voice tutor with a 10-lesson curriculum. It listens, answers,  
-reads your live lens data through ZOS-API, runs analyses for real numbers, and points at the UI for you.
+[![Latest Release](https://img.shields.io/github/v/release/lezi1267/zemax-voice-tutor?label=Release&color=2572E8&style=flat-square)](https://github.com/lezi1267/zemax-voice-tutor/releases/latest)
+[![Rust Native](https://img.shields.io/badge/Rust-Native%2019MB-3DD68C?style=flat-square&logo=rust&logoColor=white)](voice-tutor-rs/)
+[![Platform](https://img.shields.io/badge/Windows-10%20%2F%2011-0078D6?style=flat-square&logo=windows&logoColor=white)](https://github.com/lezi1267/zemax-voice-tutor/releases/latest)
+[![OpticStudio](https://img.shields.io/badge/Zemax-ZOS--API%2022%20Tools-F4BB4A?style=flat-square)](voice-tutor-rs/bridge/ZemaxBridge.cs)
+[![License](https://img.shields.io/badge/License-MIT-64748B?style=flat-square)](LICENSE)
 
-## 新增：Rust 原生高性能重写版（推荐）
+[1 分钟快速上手](#-1-分钟快速上手推荐-rust-预编译版) · [界面与实录预览](#-界面与实录预览) · [核心能力](#-核心能力一览) · [Rust vs Python 实测](#-rust-原生版架构与实测性能) · [已知边界](#-已知边界与环境说明)
 
-全新 Rust 版位于 [`voice-tutor-rs/`](voice-tutor-rs/)：免 Python / PyTorch 1.4 GB 环境、纯 Rust SenseVoice INT8 ONNX + 光学同音词纠偏、独立 C# ZOS-API 隔离桥接、原生 Win32/UIA/WinRT OCR/60fps 穿透小幽灵、现代 `egui` 界面 + 智能防回声 + 支持限时免费的小米 `mimo-v2.5-tts` 流式语音。
+</div>
 
-- 同机实测：**STT 冷加载快 48.7×（68.3s → 1.4s）、STT 推理快 3~5×（~125 ms）、全屏截屏快 15.3×、全屏中文 OCR 快 8.7~10.6×**。
-- 详细编译、模型一键下载与性能对比见 [`voice-tutor-rs/README.md`](voice-tutor-rs/README.md)（原 Python 版 [`voice-tutor/`](voice-tutor/) 完整保留）。
+---
 
-## 30 秒上手（Python 原版）
+你对着麦克风开口，它本地听懂、结合你的当前镜头和课件思考、流式念出来，且随时可打断；带课时它能通过 ZOS-API 实时读取镜头参数、跑分析拿真实数值、必要时先备份再替你改镜头跑优化，还能在屏幕上派出小幽灵直接指给你点哪里。
+
+- **双版本共存**：推荐全新的 **Rust 原生重构版 [`voice-tutor-rs/`](voice-tutor-rs/)**（免配 1.4 GB Python/PyTorch 环境、冷启动快 48.7×、现代暗色光学工作台界面），同时完整保留 **Python 原版 [`voice-tutor/`](voice-tutor/)** 供学习或回退。
+- **隐私优先**：麦克风录音全程在本机通过 ONNX 模型转写，**录音不出本机**，只有转好的文字送往你自己的大模型接口。
+
+---
+
+## 界面与实录预览
+
+<table>
+  <tr>
+    <td align="center" width="54%">
+      <img src="demo.gif" alt="真实 OpticStudio 联动录屏" width="100%" /><br />
+      <sub><b>真实 OpticStudio 联动实录（13s）</b>：实时回答并用屏幕指示指向“分析”菜单</sub>
+    </td>
+    <td align="center" width="46%">
+      <img src="voice-tutor-rs/docs/ui-workbench.png" alt="Rust 原生光学工作台对话界面" width="100%" /><br />
+      <sub><b>Rust 原生暗色光学工作台（v0.2.1）</b>：无边框圆角窗、自绘矢量图标、实时声波与 ZOS-API 工具卡片</sub>
+    </td>
+  </tr>
+</table>
+
+<details>
+<summary>展开查看：Rust 版 10 课可视化课程目录抽屉截图</summary>
+<p align="center">
+  <img src="voice-tutor-rs/docs/ui-lessons.png" alt="Rust 版课程进度目录抽屉" width="460" />
+</p>
+</details>
+
+---
+
+## 1 分钟快速上手（推荐 Rust 预编译版）
+
+无需安装 Python、PyTorch 或 Rust 工具链，直接下载预编译包即可体验：
+
+1. **下载预编译包**：前往 [GitHub Releases](https://github.com/lezi1267/zemax-voice-tutor/releases/latest) 下载 `voice-tutor-rs-v0.2.1-win64.zip` 并解压（若从本仓库克隆，也可直接进入 [`voice-tutor-rs/`](voice-tutor-rs/) 目录）。
+2. **一键下载本地离线语音模型**（SenseVoiceSmall INT8 228 MB + Silero VAD 2.3 MB，默认走 `hf-mirror` 镜像）：
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File scripts\download_models.ps1
+   ```
+3. **填写配置文件**：复制 `.env.example` 为 `.env`，按需填入 API Key：
+   - **对话大模型（LLM）**：填智谱 `GLM_API_KEY`（[open.bigmodel.cn](https://open.bigmodel.cn/) 免费档即可），亦支持小米 MiMo 等后端。
+   - **流式语音播报（TTS）**：支持限时免费的小米 `mimo-v2.5-tts`（填 `MIMO_API_KEY`）、MiniMax `t2a_v2`、Edge TTS，以及免 Key 的 Windows 本地离线语音自动兜底。
+4. **双击启动**：运行 `start-rs.bat`（如需桌面快捷方式，右键运行 `install_shortcut_rs.ps1`）。
+
+> **零门槛体验**：默认 `ZEMAX_ENABLED=0`（不依赖 OpticStudio），直接即可语音聊光学、跟学 10 课课件、拖入 PDF/截图建知识库、让它看屏幕。  
+> **开启 Zemax 实时读改**（需你本人持有合法 OpticStudio 授权）：先打开 OpticStudio，点击 **编程 → 交互扩展**，把 `.env` 中 `ZEMAX_ENABLED` 改为 `1`，或在界面右上角点 **△ Zemax** 一键重连并自动解锁主窗口。
+
+<details>
+<summary>方式 B：从源码编译 Rust 版（需 Rust 1.80+ MSVC 工具链）</summary>
+
+```powershell
+cd voice-tutor-rs
+powershell -ExecutionPolicy Bypass -File scripts\download_models.ps1
+copy .env.example .env
+cargo build --release
+.\start-rs.bat
+```
+编译过程会通过 `build.rs` 自动构建 23.5 KB 的独立 C# ZOS-API 隔离桥接进程 `zemax-bridge.exe`。详见 [`voice-tutor-rs/README.md`](voice-tutor-rs/README.md)。
+</details>
+
+<details>
+<summary>方式 C：运行 Python 原版（Windows + Python 3.13）</summary>
 
 ```cmd
 cd voice-tutor
 python -m venv .venv
-.venv\Scripts\pip install -r requirements.txt -i https://pypi.tuna.tsinghua.edu.cn/simple   :: 国内换清华镜像,快很多
-copy .env.example .env      :: 填 GLM_API_KEY(open.bigmodel.cn 注册,免费档够用)
+.venv\Scripts\pip install -r requirements.txt -i https://pypi.tuna.tsinghua.edu.cn/simple
+copy .env.example .env
 .venv\Scripts\python bot.py
 ```
 
-听到它开口说话 = 全链路通。之后你对它说"开始第 1 课"。  
-默认 `ZEMAX_ENABLED=0`,不碰 Zemax —— 语音聊天、10 课课件、拖文件学习、看屏幕都能用。  
-要读数/改镜头/指路(得你自己有合法 OpticStudio 授权):先开 Zemax,点 **编程 → 交互扩展**,再把 `.env` 里 `ZEMAX_ENABLED` 改成 `1`。
+- 详细安装排错见 [`INSTALL.md`](INSTALL.md)，音色与原版说明见 [`voice-tutor/README.md`](voice-tutor/README.md)。
+- 桌面快捷方式：`pwsh voice-tutor/install_shortcut.ps1`；试听音色：`voice-tutor\.venv\Scripts\python voice-tutor\make_samples.py`。
+</details>
 
-装不上、首次下载要多久、Zemax 前置条件:[INSTALL.md](INSTALL.md)。  
-完整说明、音色选择、常见坑:[voice-tutor/README.md](voice-tutor/README.md)。  
-想桌面双击启动:`pwsh voice-tutor/install_shortcut.ps1` 建桌面快捷方式(控制台自动最小化)。  
-想挑音色:`voice-tutor\.venv\Scripts\python voice-tutor\make_samples.py` 生成试听音频到 `voice-tutor\data\samples\`。
+---
 
-## 它能做什么
+## 核心能力一览
 
-| 能力               | 怎么说                                                                        |
-| ---------------- | -------------------------------------------------------------------------- |
-| 按课件带课            | "开始第 N 课"                                                                  |
-| 读你正在编辑的镜头        | "我填了什么""帮我检查参数"                                                            |
-| 跑分析拿真实数值         | "RMS 多少""焦距多少""图怎么样"                                                       |
-| 读像差系数 / 场曲畸变     | "球差多大""什么像差最狠""场曲多少"                                                       |
-| 读评价函数            | "MF 多少""我有几个变量"                                                            |
-| **替你动手改镜头**      | "帮我把 R2 改成 63.7""加个波长 0.4861""把半径设成变量"                                     |
-| **撤销**           | "改坏了""恢复原样"(每次动手前自动备份到 `voice-tutor\data\backups\`)                        |
-| **替你跑优化 / 扫参数**  | "你帮我优化""扫一遍半径找最好的"                                                         |
-| 屏幕上指给你点哪里        | 带课时自动触发(小幽灵滑过去)                                                            |
-| OCR 读 API 读不到的内容 | "屏幕上/图上写的什么"                                                               |
-| **看分析图的形状和趋势**   | "这个点列图是什么形状""MTF 曲线怎么往下掉""这个弹窗写的什么"                                        |
-| **跑任意一个分析**      | "跑一下波前""看渐晕""公差直方图怎么样"                                                     |
-| **拖文件让它学**       | 把课件/手册 PDF/教材/截图拖进对话小窗,或拖进 `voice-tutor\data\knowledge\收件箱\`;之后问"那份资料里怎么说" |
-| 打字提问 / 打断        | 对话小窗底部输入框;按 Esc 打断她念话                                                      |
-| 要一份学习总结          | "给我一份学习报告" → 生成 `课程\学习报告.md`                                               |
-| 验收 + 记进度 + 断点续教  | 数字对上才记;重启后接着上次那步教                                                          |
+| 模块 | 能帮你做什么 | 直接这样说 / 这样用 |
+| --- | --- | --- |
+| **全双工语音对话** | 本地低延迟转写 + 光学同音词纠偏 + 智能防回声 + `<15 ms` 随时打断 | 直接开口说话，或底部打字提问；按 `Esc` 立即静音打断 |
+| **10 课系统带教** | 按课件循序渐进带实操、真数值验收、记录学习进度与断点续教、生成学习报告 | “开始第 1 课”“继续上次进度”“给我一份学习报告” |
+| **Zemax 实时读数与分析** | 读取镜头数据表、点列图 RMS、有效焦距、五种像差/色差、场曲畸变、评价函数及任意分析 | “我填了什么”“RMS 和焦距多少”“什么像差最狠”“跑一下波前/MTF” |
+| **安全动手改镜头与优化** | 改曲率半径/厚度/玻璃/波长、设变量、局部优化、扫参数；**每次动手前自动备份** | “帮我把第 2 面半径改成 63.7”“设为变量跑优化”“改坏了，恢复原样” |
+| **屏幕视觉与小幽灵指路** | 60fps 透明穿透小幽灵在屏幕指点菜单；WinRT 中文 OCR 读字 + 视觉模型看分析图形状 | “点列图是什么形状”“MTF 曲线怎么往下掉”“这个弹窗写的什么” |
+| **拖文件入库学习** | 拖拽 PDF / DOCX / MD / TXT / 截图进窗口，词袋 + 语义向量双路检索，不瞎编 | 把教材/讲义拖进窗口后问：“那份资料里关于双胶合怎么说？” |
 
-链路:麦克风 → FunASR SenseVoice(本地识别) → 智谱 GLM(LLM) → TTS(piper / edge / minimax) → 扬声器。  
-你的录音不出本机,只有转好的文字上云。  
-看图另走一条:截屏 → 智谱免费视觉模型 `glm-4.6v-flash`(同一个 key,不新增账号)。
+---
 
-## 目录
+## Rust 原生版架构与实测性能
 
-| 路径                                                   | 是什么                                                                  |
-| ---------------------------------------------------- | -------------------------------------------------------------------- |
-| [voice-tutor-rs/](voice-tutor-rs/)                   | **Rust 原生重构版**：单文件高性能主程序 + 23.5 KB ZOS-API 隔离桥接 + `egui` 现代界面 + 小米 MiMo/MiniMax/Edge 流式 TTS |
-| [voice-tutor/](voice-tutor/)                         | Python 原版主程序:语音管线 + 22 个 Zemax/课程/资料工具                                |
-| [voice-tutor/vision.py](voice-tutor/vision.py)       | 视觉:截屏或图片 → 智谱免费视觉模型,回文字给主模型                                          |
-| [voice-tutor/knowledge.py](voice-tutor/knowledge.py) | 拖文件学习:抽文本 → 切块 → 词+向量两路检索                                            |
-| [voice-tutor/data/](voice-tutor/data/)               | 生成物都在这儿:`samples\`(试听)、`backups\`(改镜头前的备份)、`knowledge\`(学过的资料 + 收件箱) |
-| [课程/](课程/)                                           | [学习路线.md](课程/学习路线.md)(10 课总纲)+ 第1课…第10课\_*.md(bot 直接读这些文件带课)         |
-| [zemax/zemax\_api.py](zemax/zemax_api.py)            | ZOS-API 连接入口(extension / standalone)                                 |
-| [zemax/guide.py](zemax/guide.py)                     | 屏幕小幽灵指引(画光圈 + 气泡)                                                    |
-| [zemax/dialog\_fix.py](zemax/dialog_fix.py)          | 驯服交互扩展小窗:解锁被它锁住的所有窗口                                                 |
-| [zemax/shot.py](zemax/shot.py)                       | DPI 感知全屏截屏                                                           |
-| [archive/](archive/)                                 | 用完的一次性脚本(留着查,不参与运行)                                                  |
-| [selftest.py](voice-tutor/selftest.py)               | 全系统自检(Zemax 没开的项自动 SKIP)                                             |
-
-## 跑自检
-
-```cmd
-cd voice-tutor
-.venv\Scripts\python check_names.py   :: 静态查 NameError(漏 import 这类)
-.venv\Scripts\python selftest.py      :: 逐项 PASS/FAIL/SKIP,不碰你的学习档案
+```mermaid
+flowchart LR
+    Mic["🎙 WASAPI 麦克风"] --> VAD["Silero VAD v5\n+ 智能防回声"]
+    VAD --> STT["SenseVoiceSmall INT8\n+ 光学同音词纠偏"]
+    STT --> LLM["LLM 对话与工具调度\n(GLM / MiMo)"]
+    LLM <--> Bridge["zemax-bridge.exe (23.5 KB)\n隔离 NDJSON-RPC · ZOS-API"]
+    LLM <--> KB["本地知识库 + 10 课课件\n+ Win32 截屏 / WinRT OCR"]
+    LLM --> TTS["双槽预取流式 TTS\n(MiMo / MiniMax / Edge / 本地)"]
+    TTS --> Spk["🔊 WASAPI 扬声器\n(<15ms 原子打断)"]
 ```
 
-## 环境
+在同台 Windows 笔记本 CPU 上使用相同 5.59s 中文音频、相同知识库与 2560×1080 全屏实测对比：
 
-Windows + Python 3.13。依赖见 [voice-tutor/requirements.txt](voice-tutor/requirements.txt)  
-(已实测锁版本)。Zemax OpticStudio 2023 R1 实测可用,ZOS-API 走 [ZOSPy](https://github.com/MREYE-LUMC/ZOSPy)。
+| 评测项 | Python 原版 (`voice-tutor`) | Rust 原生版 (`voice-tutor-rs`) | 实测提升 |
+| --- | --- | --- | --- |
+| SenseVoice 冷加载 | `68,265 ms` (含 PyTorch/FunASR) | **`1,400 ms`** | **快 48.7×** |
+| SenseVoice 推理耗时 (5.59s 音频) | `573 ms` 首轮 / `364 ms` 热态 | **`104 ms` ~ `127 ms`** | **快 2.9× ~ 5.5×** |
+| 知识库冷启动 + 首次查询 | `2,410 ms` | **`134 ms`** | **快 18.0×** |
+| 2560×1080 全屏截图 | `696 ms` (PIL) | **`46 ms`** (Win32 GDI) | **快 15.3×** |
+| 2560×1080 全屏中文 OCR | `3,408 ~ 4,135 ms` | **`390 ms`** (WinRT OCR) | **快 8.7× ~ 10.6×** |
+| 运行时体积 | `.venv` 1.4 GB + 936 MB 模型 | **19 MB** 主程序 + 228 MB INT8 | **体量降 ~90%** |
 
-STT/TTS 都在本地或你自己的云端账号上跑;LLM 和 minimax TTS 需要你自己的 API key,仓库里不含任何 key。
+> 更多 Rust 架构细节（进程隔离防 Zemax 卡死、多源 STT/TTS 自动兜底、光学纠偏与全部基准命令）请参阅 [`voice-tutor-rs/README.md`](voice-tutor-rs/README.md)。
 
-## 已知边界
+---
 
-- 本地外放没有回声消除:建议戴耳机,否则它会被自己的声音打断。
-- OCR 只认字;图形几何(点列图形状、MTF 怎么掉)走 look_screen 给视觉模型看。要精确数字优先 API 读数。  
-  免费视觉档偶尔被挤爆(会自动换模型)。要她直接看像素:`.env` 里 `MAIN_VISION=1` 且 `GLM_MODEL` 换成带视觉的  
-  (免费 `glm-4.6v-flash`);默认 glm-4.5-air 没有视觉。
-- 拖进来的资料是 词重叠 + 语义向量 两路合分(向量拿不到退回纯词袋):词和语义都没命中时她会如实说"没讲到",不硬引。  
-  扫描件 PDF 抽不出文字 —— 把关键页截图拖进来,她改用眼睛看。
-- 交互扩展一次只认一个连接:bot 启动就连上并长驻(退出时才断开),所以同一时刻别再开第二个 API 客户端。
-- 她会动手改你的镜头(改半径/设变量/跑优化),但**每次动手前都自动存一份** 到 `voice-tutor\data\backups\`,  
-  说"恢复原样"就拉回来。课件要求你自己练的步骤她不会代做。
-- 优化只朝评价函数最小跑:没有 EFFL 之类的约束时焦距会漂,她会主动提醒(实测 97mm → 74mm 那次就是)。
+## 目录结构
+
+| 路径 | 说明 |
+| --- | --- |
+| [`voice-tutor-rs/`](voice-tutor-rs/) | **Rust 原生重构版（推荐）**：单文件主程序 + 23.5 KB C# ZOS-API 隔离桥接 + 现代暗色 `egui` 界面 + 多源流式 TTS |
+| [`voice-tutor/`](voice-tutor/) | **Python 原版**：语音管线、视觉看图（`vision.py`）、混合检索知识库（`knowledge.py`）与 22 个工具 |
+| [`课程/`](课程/) | [`学习路线.md`](课程/学习路线.md) 与第 1 课～第 10 课完整光学设计实操课件（单透镜 → 双胶合 → 库克三片式 → 公差 → ZOS-API） |
+| [`zemax/`](zemax/) | 原版 Python 的 ZOS-API 封装、屏幕指引与窗口解锁模块 |
+| [`INSTALL.md`](INSTALL.md) | 详细安装指南、首次模型下载说明与 OpticStudio 前置检查 |
+| [`archive/`](archive/) | 历史一次性验证脚本存档（不参与运行） |
+
+---
+
+## 快速自检
+
+```powershell
+# Rust 版全链路离线自检（不消耗云端额度、不修改学习进度）
+cd voice-tutor-rs
+.\voice-tutor-rs.exe --self-check
+.\voice-tutor-rs.exe --preview-ui   # 离线预览新版光学暗色窗口
+
+# Python 版自检
+cd voice-tutor
+.venv\Scripts\python selftest.py
+```
+
+---
+
+## 已知边界与环境说明
+
+- **运行环境**：Windows 10 / 11；Zemax OpticStudio 2023 R1 实测可用（Python 版走 [ZOSPy](https://github.com/MREYE-LUMC/ZOSPy)，Rust 版走独立 .NET Framework 4.x `zemax-bridge.exe` 直连本机 `ZOSAPI.dll`）。
+- **声学外放**：Rust 版内置播放感知**智能防回声（Echo Guard）**可大幅缓解外放自打断，但戴耳机仍能获得最佳全双工随时打断体验。
+- **读数 vs 看图**：精确光学数值优先走 ZOS-API 读取；点列图形状、MTF 曲线趋势等走截屏视觉模型（`glm-4.6v-flash` 免费档），文字弹窗走本地 WinRT OCR。
+- **拖入资料检索**：采用词袋 + 语义向量两路合分，无命中时会如实告知“资料里未提到”而不硬编；扫描版 PDF 可将关键页截图直接拖进窗口由视觉模型读取。
+- **交互扩展单连接限制**：OpticStudio 交互扩展同一时刻仅允许一个客户端连接，启动助教后请勿同时挂载第二个 ZOS-API 客户端。
+- **自动备份与优化约束**：任何修改镜头操作前均自动保存备份至 `voice-tutor\data\backups\`，随时说“恢复原样”可撤回；无焦距（EFFL）约束时局部优化可能引起焦距漂移，助教会主动提醒。
+- **密钥安全**：本仓库不包含任何 API Key，所有密钥均保存在本地被 `.gitignore` 忽略的 `.env` 中。
 
 ## License
 
-MIT — 见 [LICENSE](LICENSE)。Zemax / OpticStudio 是 Ansys 的商标,本项目与 Ansys 无关,  
-需要你自己持有合法的 OpticStudio 授权。
+MIT — 详见 [LICENSE](LICENSE)。  
+Zemax / OpticStudio 是 Ansys 的注册商标，本项目为独立开源学习工具，与 Ansys 无官方关联；使用 ZOS-API 功能需您自行持有合法的 OpticStudio 授权。
