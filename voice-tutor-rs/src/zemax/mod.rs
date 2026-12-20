@@ -545,9 +545,12 @@ impl ZemaxManager {
             "insert": args.get("插入面").cloned().unwrap_or(json!([])),
             "remove": args.get("删除面").cloned().unwrap_or(json!([])),
             "surfaces": args.get("面改动").cloned().unwrap_or(json!([])),
+            "aperture_type": args.get("孔径类型").cloned().unwrap_or(Value::Null),
             "aperture": args.get("孔径值").cloned().unwrap_or(Value::Null),
+            "field_type": args.get("视场类型").cloned().unwrap_or(Value::Null),
             "add_wavelengths": args.get("加波长").cloned().unwrap_or(json!([])),
             "add_fields": args.get("加视场").cloned().unwrap_or(json!([])),
+            "add_merit_operands": args.get("评价函数操作数").cloned().unwrap_or(json!([])),
         });
         match self
             .rpc_raw("edit_zemax", params, Duration::from_secs(40))
@@ -658,6 +661,7 @@ impl ZemaxManager {
         let attr = match item_zh {
             "厚度" => "Thickness",
             "半口径" => "SemiDiameter",
+            "圆锥" | "圆锥系数" => "Conic",
             _ => "Radius",
         };
         let params = json!({
@@ -885,7 +889,7 @@ impl ZemaxManager {
         list.extend([
             tool_schema(
                 "read_lde",
-                "读取学生当前 Zemax 的镜头数据编辑器(LDE):每个面的类型/半径/厚度/材料/半口径、是否变量,以及系统孔径、视场表、波长表。",
+                "完整读取学生当前 Zemax 镜头数据编辑器(LDE):每面的序号、是否光阑(STOP)、表面类型、注释、半径、厚度、材料、圆锥系数(Conic)、半口径、机械半口径、膜层、变量与求解状态、非球面/坐标间断扩展参数(Par1..Par8),以及系统孔径、视场类型与视场表、波长表(含主波长)。",
                 json!({}),
                 &[],
             ),
@@ -937,7 +941,7 @@ impl ZemaxManager {
             ),
             tool_schema(
                 "edit_zemax",
-                "替学生改 Zemax:插/删面、改半径/厚度/材料/半口径/注释、设/取消变量、改孔径、加波长/视场。改前自动备份,返回的'改完之后'是实测值。",
+                "替学生改 Zemax 真实参数(绝不拿注释凑数):插/删面、切表面类型(标准面/偶次非球面/坐标间断/近轴面等)、设光阑面、改半径/厚度/材料/圆锥系数(如抛物面填-1)/半口径/机械半口径/膜层/注释、设变量/玻璃替代/边缘光线高度求解、改非球面或坐标间断扩展参数(Par1..Par12)、改孔径类型与值、改视场类型、加波长/视场、加评价函数操作数。改前自动备份,返回的'改完之后'是实测值。",
                 json!({
                     "插入面": { "type": "array", "items": { "type": "integer" } },
                     "删除面": { "type": "array", "items": { "type": "integer" } },
@@ -947,20 +951,46 @@ impl ZemaxManager {
                             "type": "object",
                             "properties": {
                                 "面": { "type": "integer" },
+                                "表面类型": { "type": "string", "description": "如 标准面 / 偶次非球面 / 奇次非球面 / 坐标间断 / 近轴面 / 倾斜面" },
+                                "设光阑": { "type": "boolean", "description": "设为 true 将该面设为 STOP 光阑面" },
                                 "半径": { "type": "number" },
                                 "厚度": { "type": "number" },
-                                "材料": { "type": "string" },
+                                "材料": { "type": "string", "description": "玻璃名(如 N-BK7/N-SF6)或 MIRROR(反射镜)或留空(空气)" },
+                                "圆锥系数": { "type": "number", "description": "圆锥系数 Conic: 0=球面, -1=抛物面, <-1=双曲面, -1~0=椭圆面" },
                                 "半口径": { "type": "number" },
+                                "机械半口径": { "type": "number" },
+                                "膜层": { "type": "string" },
                                 "注释": { "type": "string" },
                                 "半径是变量": { "type": "boolean" },
-                                "厚度是变量": { "type": "boolean" }
+                                "厚度是变量": { "type": "boolean" },
+                                "圆锥系数是变量": { "type": "boolean" },
+                                "材料替代": { "type": "boolean", "description": "设为 true 开启玻璃替代求解(S)" },
+                                "厚度求解": { "type": "string", "description": "如 边缘光线高度(自动找近轴像面) 或 固定" },
+                                "扩展参数": { "type": "object", "description": "非球面/坐标间断扩展列,如 {\"2\": 1e-6, \"3\": -2e-9} 对应 Par2/Par3" },
+                                "扩展参数变量": { "type": "array", "items": { "type": "integer" }, "description": "把指定 Par 编号设为变量,如 [2, 3]" }
                             },
                             "required": ["面"]
                         }
                     },
+                    "孔径类型": { "type": "string", "description": "入瞳直径 / 像空间F数 / 物空间NA / 按光阑尺寸浮动" },
                     "孔径值": { "type": "number" },
+                    "视场类型": { "type": "string", "description": "角度 / 物高 / 近轴像高 / 实际像高" },
                     "加波长": { "type": "array", "items": { "type": "number" } },
-                    "加视场": { "type": "array", "items": { "type": "number" } }
+                    "加视场": { "type": "array", "items": { "type": "number" } },
+                    "评价函数操作数": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "类型": { "type": "string", "description": "如 EFFL / TOTR / MNCT / MXCT / MNET / AXCL / RSCE" },
+                                "目标": { "type": "number" },
+                                "权重": { "type": "number" },
+                                "参数1": { "type": "integer" },
+                                "参数2": { "type": "integer" }
+                            },
+                            "required": ["类型"]
+                        }
+                    }
                 }),
                 &[],
             ),
@@ -974,7 +1004,7 @@ impl ZemaxManager {
             ),
             tool_schema(
                 "run_optimize",
-                "替学生跑本地优化:可先设变量(如 [[2,'半径'],[3,'半径']]),评价函数为空自动建 RSCE+EFFL。改前自动备份。",
+                "替学生跑本地优化:可先设变量(如 [[2,'半径'],[1,'圆锥'],[5,'Par2']]),评价函数为空自动建 RSCE+EFFL。改前自动备份。",
                 json!({
                     "变量": {
                         "type": "array",
@@ -985,10 +1015,10 @@ impl ZemaxManager {
             ),
             tool_schema(
                 "scan_param",
-                "批量扫描某面的半径/厚度/半口径从 起 到 止(步长 步),每点跑点列图 RMS 并返回最佳值,扫完恢复原值。",
+                "批量扫描某面的半径/厚度/圆锥系数/半口径从 起 到 止(步长 步),每点跑点列图 RMS 并返回最佳值,扫完恢复原值。",
                 json!({
                     "面": { "type": "integer" },
-                    "项": { "type": "string", "enum": ["半径", "厚度", "材料", "半口径"] },
+                    "项": { "type": "string", "enum": ["半径", "厚度", "圆锥系数", "半口径"] },
                     "起": { "type": "number" },
                     "止": { "type": "number" },
                     "步": { "type": "number" }

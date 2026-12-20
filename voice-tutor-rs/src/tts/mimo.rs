@@ -73,14 +73,17 @@ impl MiMoTts {
             }
         });
 
-        let resp = self
-            .http
-            .post(&url)
-            .bearer_auth(&self.api_key)
-            .header("api-key", &self.api_key)
-            .json(&body)
-            .send()
-            .await?;
+        let resp = tokio::time::timeout(
+            Duration::from_secs(15),
+            self.http
+                .post(&url)
+                .bearer_auth(&self.api_key)
+                .header("api-key", &self.api_key)
+                .json(&body)
+                .send(),
+        )
+        .await
+        .map_err(|_| anyhow!("MiMo TTS 请求响应头超时(15s)"))??;
 
         if !resp.status().is_success() {
             let st = resp.status();

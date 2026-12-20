@@ -3,8 +3,8 @@
 ///
 /// Works uniformly across all TTS backends (MiMo, MiniMax, Edge, Windows Local) with <1ms latency.
 
-/// Trim excessively long leading/trailing silence (> `keep_ms`) from a TTS audio chunk
-/// so consecutive clauses flow tightly without sluggish gaps.
+/// Trim excessively long leading/trailing silence (> `keep_ms`) from a complete TTS buffer.
+#[allow(dead_code)]
 pub fn trim_edge_silence(samples: &[f32], sample_rate: u32, keep_ms: u32) -> &[f32] {
     if samples.is_empty() || sample_rate == 0 {
         return samples;

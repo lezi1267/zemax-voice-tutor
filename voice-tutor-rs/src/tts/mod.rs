@@ -16,7 +16,7 @@ use tokio::sync::mpsc;
 use tracing::warn;
 
 use crate::audio::playback::AudioPlayer;
-use crate::audio::speed::{trim_edge_silence, StreamingWsola};
+use crate::audio::speed::StreamingWsola;
 use crate::audio::AudioState;
 use crate::config::{AppConfig, TtsEngine};
 use crate::latency::LatencyTracker;
@@ -134,6 +134,15 @@ impl TtsRouter {
             let mut scaler: Option<StreamingWsola> = None;
             let mut last_sr = 24000_u32;
 
+            // Adaptive streaming jitter pre-buffer (~700ms scaled with playback speed):
+            // MiMo TTS SSE chunks can have 350~700ms inter-chunk jitter spikes; buffering a brief
+            // runway before starting playback prevents mid-sentence underruns and button flicker,
+            // while short clauses flush immediately on stream EOF.
+            let prebuf_secs = (0.70 * speed).clamp(0.55, 1.10);
+            let mut prebuf: Vec<f32> = Vec::new();
+            let mut started_clause = false;
+            let mut trimmed_lead = false;
+
             while let Some(chunk) = pcm_rx.recv().await {
                 if audio_state.current_gen() != gen {
                     handle.abort();
@@ -143,43 +152,78 @@ impl TtsRouter {
                     continue;
                 }
                 last_sr = chunk.sample_rate;
-                let trimmed = trim_edge_silence(&chunk.samples, chunk.sample_rate, 30);
-                if trimmed.is_empty() {
-                    continue;
-                }
+
+                // Only trim excessive leading silence on the very first audible portion of a clause;
+                // NEVER chop mid-stream chunks (which causes choppy consonants and clicks).
+                let slice: &[f32] = if !trimmed_lead {
+                    const THRESH: f32 = 0.008;
+                    if let Some(first_loud) = chunk.samples.iter().position(|&s| s.abs() >= THRESH) {
+                        trimmed_lead = true;
+                        let keep = (chunk.sample_rate as usize * 35) / 1000;
+                        &chunk.samples[first_loud.saturating_sub(keep)..]
+                    } else {
+                        continue;
+                    }
+                } else {
+                    &chunk.samples
+                };
 
                 let processed = if (speed - 1.0).abs() >= 0.02 {
                     let s = scaler.get_or_insert_with(|| StreamingWsola::new(chunk.sample_rate, speed));
                     if s.sample_rate() != chunk.sample_rate {
                         *s = StreamingWsola::new(chunk.sample_rate, speed);
                     }
-                    s.push(trimmed)
+                    s.push(slice)
                 } else {
-                    trimmed.to_vec()
+                    slice.to_vec()
                 };
 
                 if processed.is_empty() {
                     continue;
                 }
-                if !marked_audio {
-                    marked_audio = true;
-                    latency.mark("first_audio");
+
+                if !started_clause {
+                    prebuf.extend_from_slice(&processed);
+                    let target_samples = (chunk.sample_rate as f32 * prebuf_secs) as usize;
+                    if prebuf.len() < target_samples {
+                        continue;
+                    }
+                    started_clause = true;
+                    if !marked_audio {
+                        marked_audio = true;
+                        latency.mark("first_audio");
+                    }
+                    let batch = std::mem::take(&mut prebuf);
+                    let ok = player.push_pcm(&batch, chunk.sample_rate, gen).await;
+                    if !ok {
+                        handle.abort();
+                        break;
+                    }
+                    latency.mark("playback_started");
+                } else {
+                    let ok = player.push_pcm(&processed, chunk.sample_rate, gen).await;
+                    if !ok {
+                        handle.abort();
+                        break;
+                    }
                 }
-                let ok = player.push_pcm(&processed, chunk.sample_rate, gen).await;
-                if !ok {
-                    handle.abort();
-                    break;
-                }
-                latency.mark("playback_started");
             }
 
-            // Flush remaining WSOLA overlap tail at clause end
+            // Flush any buffered short clause + remaining WSOLA overlap tail at clause EOF
             if audio_state.current_gen() == gen {
                 if let Some(mut s) = scaler {
                     let tail = s.flush();
                     if !tail.is_empty() {
-                        let _ = player.push_pcm(&tail, last_sr, gen).await;
+                        prebuf.extend_from_slice(&tail);
                     }
+                }
+                if !prebuf.is_empty() {
+                    if !marked_audio {
+                        marked_audio = true;
+                        latency.mark("first_audio");
+                    }
+                    let _ = player.push_pcm(&prebuf, last_sr, gen).await;
+                    latency.mark("playback_started");
                 }
             } else {
                 handle.abort();

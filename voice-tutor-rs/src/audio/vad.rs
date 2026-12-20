@@ -158,6 +158,22 @@ impl SpeechSegmenter {
         }
     }
 
+    pub fn is_in_speech(&self) -> bool {
+        self.in_speech
+    }
+
+    pub fn reset_state(&mut self) {
+        self.in_speech = false;
+        self.speech_buf.clear();
+        self.pre_roll.clear();
+        self.pending.clear();
+        self.consec_speech = 0;
+        self.consec_silence = 0;
+        self.echo_bleed_ema = 0.0;
+        self.was_bot_speaking = false;
+        self.vad.reset();
+    }
+
     pub fn push_samples(&mut self, samples: &[f32], audio_state: &AudioState) -> Vec<VadEvent> {
         let mut events = Vec::new();
         if audio_state.mic_muted.load(Ordering::Relaxed)

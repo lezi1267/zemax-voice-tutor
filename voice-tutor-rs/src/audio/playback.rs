@@ -75,6 +75,10 @@ impl AudioPlayer {
         let state_cb = state.clone();
         let active_gen = Arc::new(AtomicU64::new(state.current_gen()));
         let active_gen_cb = active_gen.clone();
+        // ~120ms debounce before dropping `bot_speaking` to false on brief underruns
+        // (generation change on barge-in still drops `bot_speaking` to false immediately!)
+        let hold_frames = (output_rate as usize * 12) / 100;
+        let mut silence_frames = hold_frames;
 
         let err_fn = |err| warn!("扬声器播放流错误: {}", err);
 
@@ -82,7 +86,15 @@ impl AudioPlayer {
             SampleFormat::F32 => device.build_output_stream(
                 &config,
                 move |data: &mut [f32], _| {
-                    fill_output_f32(data, channels, &mut cons, &state_cb, &active_gen_cb);
+                    fill_output_f32(
+                        data,
+                        channels,
+                        &mut cons,
+                        &state_cb,
+                        &active_gen_cb,
+                        &mut silence_frames,
+                        hold_frames,
+                    );
                 },
                 err_fn,
                 None,
@@ -90,7 +102,15 @@ impl AudioPlayer {
             SampleFormat::I16 => device.build_output_stream(
                 &config,
                 move |data: &mut [i16], _| {
-                    fill_output_i16(data, channels, &mut cons, &state_cb, &active_gen_cb);
+                    fill_output_i16(
+                        data,
+                        channels,
+                        &mut cons,
+                        &state_cb,
+                        &active_gen_cb,
+                        &mut silence_frames,
+                        hold_frames,
+                    );
                 },
                 err_fn,
                 None,
@@ -98,7 +118,15 @@ impl AudioPlayer {
             SampleFormat::U16 => device.build_output_stream(
                 &config,
                 move |data: &mut [u16], _| {
-                    fill_output_u16(data, channels, &mut cons, &state_cb, &active_gen_cb);
+                    fill_output_u16(
+                        data,
+                        channels,
+                        &mut cons,
+                        &state_cb,
+                        &active_gen_cb,
+                        &mut silence_frames,
+                        hold_frames,
+                    );
                 },
                 err_fn,
                 None,
@@ -155,17 +183,34 @@ impl AudioPlayer {
     }
 
     /// Wait until queued samples for `gen` finish playing or `gen` is interrupted.
+    /// Includes a 2.5s stall guard so a broken WASAPI output stream can never freeze a turn forever.
     pub async fn wait_drained(&self, gen: u64) {
+        let mut last_occ = usize::MAX;
+        let mut stagnant_ms = 0u32;
         loop {
             if self.inner.state.current_gen() != gen {
                 return;
             }
-            let empty = {
+            let (empty, occ) = {
                 let prod = self.inner.producer.lock();
-                prod.is_empty()
+                (prod.is_empty(), prod.occupied_len())
             };
             if empty && !self.inner.state.bot_speaking.load(Ordering::Acquire) {
                 return;
+            }
+            if occ == last_occ {
+                stagnant_ms += 15;
+                if stagnant_ms >= 2500 {
+                    warn!(
+                        "扬声器排空停滞({}ms, 剩余={} 样本), 强制释放播报状态",
+                        stagnant_ms, occ
+                    );
+                    self.inner.state.bot_speaking.store(false, Ordering::Release);
+                    return;
+                }
+            } else {
+                last_occ = occ;
+                stagnant_ms = 0;
             }
             tokio::time::sleep(Duration::from_millis(15)).await;
         }
@@ -182,18 +227,50 @@ fn next_valid_sample(cons: &mut ringbuf::HeapCons<(f32, u64)>, current_gen: u64)
     None
 }
 
+fn update_speaking_state(
+    state: &AudioState,
+    active_gen: &AtomicU64,
+    cur_gen: u64,
+    played: usize,
+    total_frames: usize,
+    sum_sq: f32,
+    silence_frames: &mut usize,
+    hold_frames: usize,
+) {
+    if played > 0 {
+        *silence_frames = 0;
+        state.bot_speaking.store(true, Ordering::Release);
+        state.set_speaker_rms((sum_sq / played as f32).sqrt());
+    } else if active_gen.load(Ordering::Acquire) != cur_gen {
+        // Generation bumped by barge-in / Esc -> immediately clear speaking flag!
+        *silence_frames = hold_frames;
+        state.bot_speaking.store(false, Ordering::Release);
+        state.set_speaker_rms(0.0);
+    } else {
+        *silence_frames = silence_frames.saturating_add(total_frames);
+        if *silence_frames >= hold_frames {
+            state.bot_speaking.store(false, Ordering::Release);
+            state.set_speaker_rms(0.0);
+        }
+    }
+}
+
 fn fill_output_f32(
     data: &mut [f32],
     channels: usize,
     cons: &mut ringbuf::HeapCons<(f32, u64)>,
     state: &AudioState,
-    _active_gen: &AtomicU64,
+    active_gen: &AtomicU64,
+    silence_frames: &mut usize,
+    hold_frames: usize,
 ) {
     let cur_gen = state.current_gen();
     let mut sum_sq = 0.0f32;
     let mut played = 0usize;
+    let ch_n = channels.max(1);
+    let total_frames = data.len() / ch_n;
 
-    for frame in data.chunks_mut(channels.max(1)) {
+    for frame in data.chunks_mut(ch_n) {
         let s = match next_valid_sample(cons, cur_gen) {
             Some(v) => {
                 played += 1;
@@ -206,13 +283,16 @@ fn fill_output_f32(
             *ch = s;
         }
     }
-    if played > 0 {
-        state.bot_speaking.store(true, Ordering::Release);
-        state.set_speaker_rms((sum_sq / played as f32).sqrt());
-    } else {
-        state.bot_speaking.store(false, Ordering::Release);
-        state.set_speaker_rms(0.0);
-    }
+    update_speaking_state(
+        state,
+        active_gen,
+        cur_gen,
+        played,
+        total_frames,
+        sum_sq,
+        silence_frames,
+        hold_frames,
+    );
 }
 
 fn fill_output_i16(
@@ -220,13 +300,17 @@ fn fill_output_i16(
     channels: usize,
     cons: &mut ringbuf::HeapCons<(f32, u64)>,
     state: &AudioState,
-    _active_gen: &AtomicU64,
+    active_gen: &AtomicU64,
+    silence_frames: &mut usize,
+    hold_frames: usize,
 ) {
     let cur_gen = state.current_gen();
     let mut sum_sq = 0.0f32;
     let mut played = 0usize;
+    let ch_n = channels.max(1);
+    let total_frames = data.len() / ch_n;
 
-    for frame in data.chunks_mut(channels.max(1)) {
+    for frame in data.chunks_mut(ch_n) {
         let s = match next_valid_sample(cons, cur_gen) {
             Some(v) => {
                 played += 1;
@@ -240,13 +324,16 @@ fn fill_output_i16(
             *ch = q;
         }
     }
-    if played > 0 {
-        state.bot_speaking.store(true, Ordering::Release);
-        state.set_speaker_rms((sum_sq / played as f32).sqrt());
-    } else {
-        state.bot_speaking.store(false, Ordering::Release);
-        state.set_speaker_rms(0.0);
-    }
+    update_speaking_state(
+        state,
+        active_gen,
+        cur_gen,
+        played,
+        total_frames,
+        sum_sq,
+        silence_frames,
+        hold_frames,
+    );
 }
 
 fn fill_output_u16(
@@ -254,13 +341,17 @@ fn fill_output_u16(
     channels: usize,
     cons: &mut ringbuf::HeapCons<(f32, u64)>,
     state: &AudioState,
-    _active_gen: &AtomicU64,
+    active_gen: &AtomicU64,
+    silence_frames: &mut usize,
+    hold_frames: usize,
 ) {
     let cur_gen = state.current_gen();
     let mut sum_sq = 0.0f32;
     let mut played = 0usize;
+    let ch_n = channels.max(1);
+    let total_frames = data.len() / ch_n;
 
-    for frame in data.chunks_mut(channels.max(1)) {
+    for frame in data.chunks_mut(ch_n) {
         let s = match next_valid_sample(cons, cur_gen) {
             Some(v) => {
                 played += 1;
@@ -274,11 +365,14 @@ fn fill_output_u16(
             *ch = q;
         }
     }
-    if played > 0 {
-        state.bot_speaking.store(true, Ordering::Release);
-        state.set_speaker_rms((sum_sq / played as f32).sqrt());
-    } else {
-        state.bot_speaking.store(false, Ordering::Release);
-        state.set_speaker_rms(0.0);
-    }
+    update_speaking_state(
+        state,
+        active_gen,
+        cur_gen,
+        played,
+        total_frames,
+        sum_sq,
+        silence_frames,
+        hold_frames,
+    );
 }

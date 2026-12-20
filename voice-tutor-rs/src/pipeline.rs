@@ -153,6 +153,7 @@ pub enum UiCommand {
     ToggleMute,
     ToggleEchoGuard,
     CycleSpeed,
+    ResetMic,
     ClearChat,
     Shutdown(tokio::sync::oneshot::Sender<()>),
 }
@@ -193,6 +194,7 @@ pub struct VoiceTutorEngine {
     context: Arc<AsyncMutex<ConversationContext>>,
     active_task: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
     task_running: Arc<std::sync::atomic::AtomicBool>,
+    mic_reset_req: Arc<std::sync::atomic::AtomicBool>,
     player: Arc<Mutex<Option<AudioPlayer>>>,
 }
 
@@ -225,6 +227,7 @@ impl VoiceTutorEngine {
             context: Arc::new(AsyncMutex::new(ConversationContext::new())),
             active_task: Arc::new(Mutex::new(None)),
             task_running: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            mic_reset_req: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             player: Arc::new(Mutex::new(None)),
         });
 
@@ -436,6 +439,13 @@ impl VoiceTutorEngine {
                             };
                             self.audio_state.set_tts_speed(next);
                         }
+                        UiCommand::ResetMic => {
+                            info!("用户手动触发重置麦克风与 VAD 状态");
+                            self.interrupt_current(false, false);
+                            self.audio_state.mic_muted.store(false, Ordering::Relaxed);
+                            self.mic_reset_req.store(true, Ordering::Release);
+                            self.log("系统", "正在重连麦克风并重置语音检测…");
+                        }
                         UiCommand::ClearChat => {
                             self.interrupt_current(false, true);
                             *self.context.lock().await = ConversationContext::new();
@@ -578,9 +588,23 @@ impl VoiceTutorEngine {
                 }
             }
 
+            let mut consec_zero_chunks = 0u32;
+            let mut hb_start = std::time::Instant::now();
+            let mut hb_chunks = 0u32;
+            let mut hb_zeros = 0u32;
+            let mut hb_min_rms = f32::INFINITY;
+            let mut hb_max_rms = 0.0f32;
+            let mut hb_max_prob = 0.0f32;
+
             loop {
+                if self.mic_reset_req.swap(false, Ordering::AcqRel) {
+                    info!("收到麦克风重置请求, 正在重建 WASAPI 采集流与 VAD 状态…");
+                    seg.reset_state();
+                    break;
+                }
                 if mic_broken.load(Ordering::Acquire) {
                     warn!("检测到麦克风流异常, 正在自动重启麦克风采集…");
+                    seg.reset_state();
                     break;
                 }
                 let next_chunk =
@@ -589,15 +613,61 @@ impl VoiceTutorEngine {
                     Ok(Some(c)) => c,
                     Ok(None) => {
                         warn!("麦克风音频通道关闭, 正在自动重连…");
+                        seg.reset_state();
                         break;
                     }
                     Err(_) => {
                         warn!("麦克风 4 秒无音频帧(设备休眠或重连), 正在自动重启采集…");
+                        seg.reset_state();
                         break;
                     }
                 };
 
+                // Detect USB audio driver silent/zero-buffer lockup (AUDCLNT_BUFFERFLAGS_SILENT)
+                let c_rms = crate::audio::rms_f32(&chunk);
+                hb_chunks += 1;
+                hb_min_rms = hb_min_rms.min(c_rms);
+                hb_max_rms = hb_max_rms.max(c_rms);
+                if c_rms < 1e-6 {
+                    consec_zero_chunks += 1;
+                    hb_zeros += 1;
+                    if consec_zero_chunks >= 250 {
+                        warn!(
+                            "麦克风连续 {} 帧输出全零静音(USB双工可能静音/断流), 自动重连采集流…",
+                            consec_zero_chunks
+                        );
+                        seg.reset_state();
+                        break;
+                    }
+                } else {
+                    consec_zero_chunks = 0;
+                }
+
                 let events = seg.push_samples(&chunk, &self.audio_state);
+                hb_max_prob = hb_max_prob.max(self.audio_state.vad_prob());
+
+                if hb_start.elapsed().as_secs() >= 8 {
+                    let phase_lbl = self.ui.lock().phase.label();
+                    info!(
+                        "VAD_HB chunks={} zeros={} rms=[{:.5},{:.5}] max_prob={:.3} in_speech={} bot_spk={} muted={} task={} phase={}",
+                        hb_chunks,
+                        hb_zeros,
+                        if hb_min_rms.is_finite() { hb_min_rms } else { 0.0 },
+                        hb_max_rms,
+                        hb_max_prob,
+                        seg.is_in_speech(),
+                        self.audio_state.bot_speaking.load(Ordering::Relaxed),
+                        self.audio_state.mic_muted.load(Ordering::Relaxed),
+                        self.task_running.load(Ordering::Relaxed),
+                        phase_lbl
+                    );
+                    hb_start = std::time::Instant::now();
+                    hb_chunks = 0;
+                    hb_zeros = 0;
+                    hb_min_rms = f32::INFINITY;
+                    hb_max_rms = 0.0;
+                    hb_max_prob = 0.0;
+                }
                 for ev in events {
                     match ev {
                         VadEvent::SpeechStart => {
@@ -903,6 +973,7 @@ impl VoiceTutorEngine {
 
             chunker_task.wait().await;
             speaker_task.wait().await;
+            info!("LLM 回合播报完毕: round={} tool_calls={}", round, turn.tool_calls.len());
 
             if self.audio_state.current_gen() != gen {
                 return;

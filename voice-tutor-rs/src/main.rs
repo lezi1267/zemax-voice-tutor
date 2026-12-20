@@ -18,12 +18,15 @@ use tracing::info;
 use crate::config::AppConfig;
 
 fn main() -> Result<()> {
+    let args: Vec<String> = std::env::args().collect();
+    let is_cli_tool = args.get(1).map(|s| s.starts_with("--") || s == "-h").unwrap_or(false);
+
     disable_console_quick_edit();
-    init_logging();
+    init_logging(!is_cli_tool);
+    install_panic_hook();
 
     zemax::win32_fix::set_dpi_aware();
 
-    let args: Vec<String> = std::env::args().collect();
     if let Some(flag) = args.get(1).map(|s| s.as_str()) {
         match flag {
             "--self-check" => return run_self_check(),
@@ -194,9 +197,17 @@ fn disable_console_quick_edit() {
 #[cfg(not(windows))]
 fn disable_console_quick_edit() {}
 
-/// Tee tracing logs to both console and a local `voice-tutor-rs.log` next to the exe
-/// so runtime diagnostics are always inspectable even when the console is minimized.
-fn init_logging() {
+fn install_panic_hook() {
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        tracing::error!("PANIC 发生: {}", info);
+        prev(info);
+    }));
+}
+
+/// Tee tracing logs to both console and (in GUI mode) a local `voice-tutor-rs.log` next to the exe
+/// so runtime diagnostics are always inspectable without CLI commands overwriting GUI logs.
+fn init_logging(write_file: bool) {
     use std::io::{self, Write};
     use std::sync::{Arc, Mutex};
 
@@ -226,16 +237,20 @@ fn init_logging() {
         }
     }
 
-    let log_path = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.join("voice-tutor-rs.log")))
-        .unwrap_or_else(|| PathBuf::from("voice-tutor-rs.log"));
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .open(&log_path)
-        .ok();
+    let file = if write_file {
+        let log_path = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.join("voice-tutor-rs.log")))
+            .unwrap_or_else(|| PathBuf::from("voice-tutor-rs.log"));
+        std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&log_path)
+            .ok()
+    } else {
+        None
+    };
     let shared_file = Arc::new(Mutex::new(file));
 
     tracing_subscriber::fmt()

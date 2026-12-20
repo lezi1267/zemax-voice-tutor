@@ -343,13 +343,22 @@ impl LlmClient {
                 body["tools"] = Value::Array(tools.to_vec());
             }
 
-            let resp = self
+            let resp = match self
                 .http
                 .post(&url)
                 .headers(headers)
                 .json(&body)
                 .send()
-                .await?;
+                .await
+            {
+                Ok(r) => r,
+                Err(e) if attempt == 0 => {
+                    warn!("WorkBuddy 请求连接抖动({e}), 250ms 后自动重试一次…");
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            };
 
             let status = resp.status();
             if (status.as_u16() == 401 || status.as_u16() == 403) && attempt == 0 {

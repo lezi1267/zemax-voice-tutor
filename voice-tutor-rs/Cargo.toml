@@ -1,6 +1,6 @@
 [package]
 name = "voice-tutor-rs"
-version = "0.2.3"
+version = "0.2.6"
 edition = "2021"
 description = "Full-duplex Zemax OpticStudio AI Voice Tutor rewritten in Rust"
 

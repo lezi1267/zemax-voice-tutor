@@ -354,6 +354,19 @@ namespace ZemaxBridge
             }
         }
 
+        private static string GetSolveStr(IEditorCell cell)
+        {
+            try
+            {
+                string s = cell.Solve.ToString().Trim();
+                return string.IsNullOrEmpty(s) ? "Fixed" : s;
+            }
+            catch
+            {
+                return "";
+            }
+        }
+
         private static Dictionary<string, object> ReadLdeCore(IOpticalSystem oss)
         {
             ILensDataEditor lde = oss.LDE;
@@ -365,14 +378,93 @@ namespace ZemaxBridge
                 ILDERow s = lde.GetSurfaceAt(i);
                 var row = new Dictionary<string, object>();
                 row["面序号"] = i;
-                try { row["类型"] = s.Type.ToString(); } catch { row["类型"] = "?"; }
+                try { if (s.IsStop) row["是否光阑"] = true; } catch { }
+                string stype = "?";
+                try { stype = s.Type.ToString(); } catch { }
+                row["类型"] = stype;
                 try { row["注释"] = s.Comment ?? ""; } catch { row["注释"] = "?"; }
                 try { row["半径"] = SanitizeDouble(s.Radius, true); } catch { row["半径"] = "?"; }
-                try { row["半径是变量"] = IsSolveVar(s.RadiusCell); } catch { row["半径是变量"] = null; }
+                try
+                {
+                    row["半径是变量"] = IsSolveVar(s.RadiusCell);
+                    string rs = GetSolveStr(s.RadiusCell);
+                    if (rs != "" && rs != "Fixed" && rs != "Variable") row["半径求解"] = rs;
+                }
+                catch { row["半径是变量"] = null; }
                 try { row["厚度"] = SanitizeDouble(s.Thickness, false); } catch { row["厚度"] = "?"; }
-                try { row["厚度是变量"] = IsSolveVar(s.ThicknessCell); } catch { row["厚度是变量"] = null; }
-                try { row["材料"] = s.Material ?? ""; } catch { row["材料"] = "?"; }
+                try
+                {
+                    row["厚度是变量"] = IsSolveVar(s.ThicknessCell);
+                    string ts = GetSolveStr(s.ThicknessCell);
+                    if (ts != "" && ts != "Fixed" && ts != "Variable") row["厚度求解"] = ts;
+                }
+                catch { row["厚度是变量"] = null; }
+                try
+                {
+                    row["材料"] = s.Material ?? "";
+                    string ms = GetSolveStr(s.MaterialCell);
+                    if (ms != "" && ms != "Fixed") row["材料求解"] = ms;
+                }
+                catch { row["材料"] = "?"; }
                 try { row["半口径"] = SanitizeDouble(s.SemiDiameter, false); } catch { row["半口径"] = "?"; }
+                try
+                {
+                    double msd = s.MechanicalSemiDiameter;
+                    if (!double.IsNaN(msd) && !double.IsInfinity(msd) && msd > 0)
+                        row["机械半口径"] = Math.Round(msd, 6);
+                }
+                catch { }
+                try
+                {
+                    double conic = s.Conic;
+                    row["圆锥系数"] = SanitizeNum(conic);
+                    object cv = IsSolveVar(s.ConicCell);
+                    if (cv is bool && (bool)cv) row["圆锥系数是变量"] = true;
+                    string cs = GetSolveStr(s.ConicCell);
+                    if (cs != "" && cs != "Fixed" && cs != "Variable") row["圆锥求解"] = cs;
+                }
+                catch { }
+                try
+                {
+                    string coat = s.Coating ?? "";
+                    if (!string.IsNullOrWhiteSpace(coat)) row["膜层"] = coat;
+                }
+                catch { }
+
+                // For non-Standard surfaces (EvenAspheric, CoordinateBreak, OddAsphere, Paraxial, Tilted, etc.),
+                // read Par1..Par8 (value + variable status + column header) so nothing is invisible!
+                if (stype != "Standard")
+                {
+                    var extra = new Dictionary<string, object>();
+                    SurfaceColumn[] parCols = new[] {
+                        SurfaceColumn.Par1, SurfaceColumn.Par2, SurfaceColumn.Par3, SurfaceColumn.Par4,
+                        SurfaceColumn.Par5, SurfaceColumn.Par6, SurfaceColumn.Par7, SurfaceColumn.Par8
+                    };
+                    for (int k = 0; k < parCols.Length; k++)
+                    {
+                        try
+                        {
+                            IEditorCell cell = s.GetSurfaceCell(parCols[k]);
+                            if (cell == null || !cell.IsActive) continue;
+                            double val = cell.DoubleValue;
+                            string sv = GetSolveStr(cell);
+                            if (Math.Abs(val) > 1e-18 || sv != "Fixed")
+                            {
+                                string label = "Par" + (k + 1);
+                                try
+                                {
+                                    string hdr = cell.Header;
+                                    if (!string.IsNullOrWhiteSpace(hdr)) label = "Par" + (k + 1) + "(" + hdr.Trim() + ")";
+                                }
+                                catch { }
+                                extra[label] = sv == "Variable" ? (object)(val.ToString("G6", CultureInfo.InvariantCulture) + " [V]") : val;
+                            }
+                        }
+                        catch { }
+                    }
+                    if (extra.Count > 0) row["扩展参数"] = extra;
+                }
+
                 rows.Add(row);
             }
 
@@ -392,6 +484,7 @@ namespace ZemaxBridge
             try
             {
                 IFields flds = oss.SystemData.Fields;
+                try { result["视场类型"] = flds.GetFieldType().ToString(); } catch { }
                 var fields = new List<Dictionary<string, object>>();
                 for (int n = 1; n <= flds.NumberOfFields; n++)
                 {
@@ -415,11 +508,14 @@ namespace ZemaxBridge
                 for (int n = 1; n <= wls.NumberOfWavelengths; n++)
                 {
                     IWavelength w = wls.GetWavelength(n);
-                    wlist.Add(new Dictionary<string, object>
+                    var wdict = new Dictionary<string, object>
                     {
+                        { "波长号", n },
                         { "波长_um", w.Wavelength },
                         { "权重", w.Weight }
-                    });
+                    };
+                    try { if (w.IsPrimary) wdict["主波长"] = true; } catch { }
+                    wlist.Add(wdict);
                 }
                 result["波长"] = wlist;
             }
@@ -499,10 +595,13 @@ namespace ZemaxBridge
             for (int i = 0; i < oss.LDE.NumberOfSurfaces; i++)
             {
                 ILDERow s = oss.LDE.GetSurfaceAt(i);
-                bool rv = false, tv = false;
+                bool rv = false, tv = false, cv = false;
                 try { rv = s.RadiusCell.Solve.ToString().Trim() == "Variable"; } catch { }
                 try { tv = s.ThicknessCell.Solve.ToString().Trim() == "Variable"; } catch { }
-                if (rv || tv) nvar++;
+                try { cv = s.ConicCell.Solve.ToString().Trim() == "Variable"; } catch { }
+                if (rv) nvar++;
+                if (tv) nvar++;
+                if (cv) nvar++;
             }
 
             return new Dictionary<string, object>
@@ -530,6 +629,67 @@ namespace ZemaxBridge
                 { "loaded", path },
                 { "现在", ReadLdeCore(oss) }
             };
+        }
+
+        private static SurfaceType ParseSurfaceType(string raw)
+        {
+            string s = (raw ?? "").Trim();
+            string low = s.ToLowerInvariant();
+            if (low == "standard" || s.Contains("标准")) return SurfaceType.Standard;
+            if (low == "evenaspheric" || low == "evenasphere" || s.Contains("偶次非球面")) return SurfaceType.EvenAspheric;
+            if (low == "oddasphere" || s.Contains("奇次非球面")) return SurfaceType.OddAsphere;
+            if (low == "coordinatebreak" || low == "cb" || s.Contains("坐标间断")) return SurfaceType.CoordinateBreak;
+            if (low == "paraxial" || s.Contains("近轴")) return SurfaceType.Paraxial;
+            if (low == "tilted" || s.Contains("倾斜")) return SurfaceType.Tilted;
+            if (low == "toroidal" || s.Contains("环曲面")) return SurfaceType.Toroidal;
+            if (low == "biconic" || s.Contains("双锥")) return SurfaceType.Biconic;
+            if (low == "zernikestandardsag" || s.Contains("泽尼克")) return SurfaceType.ZernikeStandardSag;
+            return (SurfaceType)Enum.Parse(typeof(SurfaceType), s, true);
+        }
+
+        private static ZemaxApertureType ParseApertureType(string raw)
+        {
+            string s = (raw ?? "").Trim();
+            string low = s.ToLowerInvariant();
+            if (low == "entrancepupildiameter" || low == "epd" || s.Contains("入瞳")) return ZemaxApertureType.EntrancePupilDiameter;
+            if (low == "imagespacefnum" || low == "fno" || s.Contains("像空间") || s.Contains("f数") || s.Contains("F数")) return ZemaxApertureType.ImageSpaceFNum;
+            if (low == "objectspacena" || low == "na" || s.Contains("物空间")) return ZemaxApertureType.ObjectSpaceNA;
+            if (low == "floatbystopsize" || s.Contains("光阑") || s.Contains("浮动")) return ZemaxApertureType.FloatByStopSize;
+            if (low == "paraxialworkingfnum" || s.Contains("近轴工作")) return ZemaxApertureType.ParaxialWorkingFNum;
+            if (low == "objectconeangle" || s.Contains("物方锥角")) return ZemaxApertureType.ObjectConeAngle;
+            return (ZemaxApertureType)Enum.Parse(typeof(ZemaxApertureType), s, true);
+        }
+
+        private static FieldType ParseFieldType(string raw)
+        {
+            string s = (raw ?? "").Trim();
+            string low = s.ToLowerInvariant();
+            if (low == "angle" || s.Contains("角")) return FieldType.Angle;
+            if (low == "objectheight" || s.Contains("物高")) return FieldType.ObjectHeight;
+            if (low == "paraxialimageheight" || s.Contains("近轴像高")) return FieldType.ParaxialImageHeight;
+            if (low == "realimageheight" || s.Contains("实际像高")) return FieldType.RealImageHeight;
+            return (FieldType)Enum.Parse(typeof(FieldType), s, true);
+        }
+
+        private static SurfaceColumn ParIndexToColumn(int idx)
+        {
+            switch (idx)
+            {
+                case 0: return SurfaceColumn.Par0;
+                case 1: return SurfaceColumn.Par1;
+                case 2: return SurfaceColumn.Par2;
+                case 3: return SurfaceColumn.Par3;
+                case 4: return SurfaceColumn.Par4;
+                case 5: return SurfaceColumn.Par5;
+                case 6: return SurfaceColumn.Par6;
+                case 7: return SurfaceColumn.Par7;
+                case 8: return SurfaceColumn.Par8;
+                case 9: return SurfaceColumn.Par9;
+                case 10: return SurfaceColumn.Par10;
+                case 11: return SurfaceColumn.Par11;
+                case 12: return SurfaceColumn.Par12;
+                default: throw new ArgumentOutOfRangeException("Par index must be 0..12");
+            }
         }
 
         private static Dictionary<string, object> EditZemaxCore(IOpticalSystem oss, Dictionary<string, object> p)
@@ -570,6 +730,20 @@ namespace ZemaxBridge
                 ILDERow s = oss.LDE.GetSurfaceAt(n);
                 var changes = new Dictionary<string, object>();
 
+                // Surface type change FIRST so subsequent Par1..Par8 edits apply to the new type
+                if (e.ContainsKey("表面类型") && e["表面类型"] != null)
+                {
+                    string before = s.Type.ToString();
+                    SurfaceType targetType = ParseSurfaceType(Convert.ToString(e["表面类型"], CultureInfo.InvariantCulture));
+                    ISurfaceTypeSettings settings = s.GetSurfaceTypeSettings(targetType);
+                    s.ChangeType(settings);
+                    changes["表面类型"] = before + " → " + s.Type.ToString();
+                }
+                if (e.ContainsKey("设光阑") && e["设光阑"] != null && Convert.ToBoolean(e["设光阑"], CultureInfo.InvariantCulture))
+                {
+                    s.IsStop = true;
+                    changes["设光阑"] = "STOP";
+                }
                 if (e.ContainsKey("半径") && e["半径"] != null)
                 {
                     double before = s.Radius;
@@ -588,11 +762,29 @@ namespace ZemaxBridge
                     s.Material = Convert.ToString(e["材料"], CultureInfo.InvariantCulture);
                     changes["材料"] = before + " → " + s.Material;
                 }
+                if (e.ContainsKey("圆锥系数") && e["圆锥系数"] != null)
+                {
+                    double before = s.Conic;
+                    s.Conic = Convert.ToDouble(e["圆锥系数"], CultureInfo.InvariantCulture);
+                    changes["圆锥系数"] = before + " → " + s.Conic;
+                }
                 if (e.ContainsKey("半口径") && e["半口径"] != null)
                 {
                     double before = s.SemiDiameter;
                     s.SemiDiameter = Convert.ToDouble(e["半口径"], CultureInfo.InvariantCulture);
                     changes["半口径"] = before + " → " + s.SemiDiameter;
+                }
+                if (e.ContainsKey("机械半口径") && e["机械半口径"] != null)
+                {
+                    double before = s.MechanicalSemiDiameter;
+                    s.MechanicalSemiDiameter = Convert.ToDouble(e["机械半口径"], CultureInfo.InvariantCulture);
+                    changes["机械半口径"] = before + " → " + s.MechanicalSemiDiameter;
+                }
+                if (e.ContainsKey("膜层") && e["膜层"] != null)
+                {
+                    string before = s.Coating;
+                    s.Coating = Convert.ToString(e["膜层"], CultureInfo.InvariantCulture);
+                    changes["膜层"] = before + " → " + s.Coating;
                 }
                 if (e.ContainsKey("注释") && e["注释"] != null)
                 {
@@ -612,14 +804,93 @@ namespace ZemaxBridge
                     if (v) s.ThicknessCell.MakeSolveVariable(); else s.ThicknessCell.MakeSolveFixed();
                     changes["厚度是变量"] = v ? "变量" : "固定";
                 }
+                if (e.ContainsKey("圆锥系数是变量") && e["圆锥系数是变量"] != null)
+                {
+                    bool v = Convert.ToBoolean(e["圆锥系数是变量"], CultureInfo.InvariantCulture);
+                    if (v) s.ConicCell.MakeSolveVariable(); else s.ConicCell.MakeSolveFixed();
+                    changes["圆锥系数是变量"] = v ? "变量" : "固定";
+                }
+                if (e.ContainsKey("材料替代") && e["材料替代"] != null)
+                {
+                    bool sub = Convert.ToBoolean(e["材料替代"], CultureInfo.InvariantCulture);
+                    if (sub)
+                    {
+                        ISolveData sd = s.MaterialCell.CreateSolveType(SolveType.MaterialSubstitute);
+                        s.MaterialCell.SetSolveData(sd);
+                        changes["材料替代"] = "开启玻璃替代(S)";
+                    }
+                    else
+                    {
+                        s.MaterialCell.MakeSolveFixed();
+                        changes["材料替代"] = "固定";
+                    }
+                }
+                if (e.ContainsKey("厚度求解") && e["厚度求解"] != null)
+                {
+                    string ts = Convert.ToString(e["厚度求解"], CultureInfo.InvariantCulture) ?? "";
+                    if (ts.Contains("边缘光线") || ts.Equals("MarginalRayHeight", StringComparison.OrdinalIgnoreCase))
+                    {
+                        ISolveData sd = s.ThicknessCell.CreateSolveType(SolveType.MarginalRayHeight);
+                        s.ThicknessCell.SetSolveData(sd);
+                        changes["厚度求解"] = "MarginalRayHeight(近轴像面)";
+                    }
+                    else if (ts.Contains("固定") || ts.Equals("Fixed", StringComparison.OrdinalIgnoreCase))
+                    {
+                        s.ThicknessCell.MakeSolveFixed();
+                        changes["厚度求解"] = "Fixed";
+                    }
+                }
+                if (e.ContainsKey("扩展参数") && e["扩展参数"] is Dictionary<string, object>)
+                {
+                    var parDict = (Dictionary<string, object>)e["扩展参数"];
+                    foreach (var kv in parDict)
+                    {
+                        string kClean = Regex.Replace(kv.Key, @"[^0-9]", "");
+                        int pidx;
+                        if (int.TryParse(kClean, out pidx) && pidx >= 0 && pidx <= 12 && kv.Value != null)
+                        {
+                            IEditorCell cell = s.GetSurfaceCell(ParIndexToColumn(pidx));
+                            double before = cell.DoubleValue;
+                            cell.DoubleValue = Convert.ToDouble(kv.Value, CultureInfo.InvariantCulture);
+                            changes["Par" + pidx] = before + " → " + cell.DoubleValue;
+                        }
+                    }
+                }
+                if (e.ContainsKey("扩展参数变量") && e["扩展参数变量"] is IList)
+                {
+                    var vars = new List<string>();
+                    foreach (object pidxObj in (IList)e["扩展参数变量"])
+                    {
+                        int pidx = Convert.ToInt32(pidxObj, CultureInfo.InvariantCulture);
+                        if (pidx >= 0 && pidx <= 12)
+                        {
+                            s.GetSurfaceCell(ParIndexToColumn(pidx)).MakeSolveVariable();
+                            vars.Add("Par" + pidx);
+                        }
+                    }
+                    if (vars.Count > 0) changes["扩展参数变量"] = string.Join(",", vars);
+                }
+
                 edits.Add(new Dictionary<string, object> { { "面", n }, { "改动", changes } });
             }
 
+            if (p.ContainsKey("aperture_type") && p["aperture_type"] != null)
+            {
+                string before = oss.SystemData.Aperture.ApertureType.ToString();
+                oss.SystemData.Aperture.ApertureType = ParseApertureType(Convert.ToString(p["aperture_type"], CultureInfo.InvariantCulture));
+                sysd["孔径类型"] = before + " → " + oss.SystemData.Aperture.ApertureType.ToString();
+            }
             if (p.ContainsKey("aperture") && p["aperture"] != null)
             {
                 double before = oss.SystemData.Aperture.ApertureValue;
                 oss.SystemData.Aperture.ApertureValue = Convert.ToDouble(p["aperture"], CultureInfo.InvariantCulture);
                 sysd["孔径值"] = before + " → " + oss.SystemData.Aperture.ApertureValue;
+            }
+            if (p.ContainsKey("field_type") && p["field_type"] != null)
+            {
+                string before = oss.SystemData.Fields.GetFieldType().ToString();
+                oss.SystemData.Fields.SetFieldType(ParseFieldType(Convert.ToString(p["field_type"], CultureInfo.InvariantCulture)));
+                sysd["视场类型"] = before + " → " + oss.SystemData.Fields.GetFieldType().ToString();
             }
 
             var addedWls = new List<double>();
@@ -639,6 +910,28 @@ namespace ZemaxBridge
                 addedFields.Add(y);
             }
             if (addedFields.Count > 0) sysd["加视场"] = addedFields;
+
+            // Optional MFE operands addition (e.g. EFFL, TOTR, MNCT, AXCL, RSCE)
+            var addedOps = new List<string>();
+            foreach (object item in GetList(p, "add_merit_operands"))
+            {
+                var op = item as Dictionary<string, object>;
+                if (op == null || !op.ContainsKey("类型") || op["类型"] == null) continue;
+                string opName = Convert.ToString(op["类型"], CultureInfo.InvariantCulture).Trim();
+                MeritOperandType mtype = (MeritOperandType)Enum.Parse(typeof(MeritOperandType), opName, true);
+                IMFERow row = oss.MFE.InsertNewOperandAt(oss.MFE.NumberOfOperands + 1);
+                row.ChangeType(mtype);
+                if (op.ContainsKey("目标") && op["目标"] != null)
+                    row.Target = Convert.ToDouble(op["目标"], CultureInfo.InvariantCulture);
+                if (op.ContainsKey("权重") && op["权重"] != null)
+                    row.Weight = Convert.ToDouble(op["权重"], CultureInfo.InvariantCulture);
+                if (op.ContainsKey("参数1") && op["参数1"] != null)
+                    row.GetCellAt(2).IntegerValue = Convert.ToInt32(op["参数1"], CultureInfo.InvariantCulture);
+                if (op.ContainsKey("参数2") && op["参数2"] != null)
+                    row.GetCellAt(3).IntegerValue = Convert.ToInt32(op["参数2"], CultureInfo.InvariantCulture);
+                addedOps.Add(opName);
+            }
+            if (addedOps.Count > 0) sysd["新增评价操作数"] = addedOps;
 
             var resp = new Dictionary<string, object>
             {
@@ -697,7 +990,26 @@ namespace ZemaxBridge
                 int n = Convert.ToInt32(pair[0], CultureInfo.InvariantCulture);
                 string kind = Convert.ToString(pair[1], CultureInfo.InvariantCulture) ?? "";
                 ILDERow surf = oss.LDE.GetSurfaceAt(n);
-                IEditorCell cell = kind.Contains("半径") ? surf.RadiusCell : surf.ThicknessCell;
+                IEditorCell cell;
+                if (kind.Contains("圆锥") || kind.Equals("Conic", StringComparison.OrdinalIgnoreCase))
+                {
+                    cell = surf.ConicCell;
+                }
+                else if (kind.Contains("半径") || kind.Equals("Radius", StringComparison.OrdinalIgnoreCase))
+                {
+                    cell = surf.RadiusCell;
+                }
+                else if (kind.StartsWith("Par", StringComparison.OrdinalIgnoreCase) || kind.Contains("参数"))
+                {
+                    string numStr = Regex.Replace(kind, @"[^0-9]", "");
+                    int pidx;
+                    if (!int.TryParse(numStr, out pidx)) pidx = 1;
+                    cell = surf.GetSurfaceCell(ParIndexToColumn(pidx));
+                }
+                else
+                {
+                    cell = surf.ThicknessCell;
+                }
                 cell.MakeSolveVariable();
                 made.Add(n + "面" + kind);
             }
@@ -786,6 +1098,7 @@ namespace ZemaxBridge
 
             double orig = attr == "Thickness" ? s.Thickness
                         : attr == "SemiDiameter" ? s.SemiDiameter
+                        : attr == "Conic" ? s.Conic
                         : s.Radius;
 
             double start = p.ContainsKey("start") && p["start"] != null
@@ -805,6 +1118,7 @@ namespace ZemaxBridge
                 {
                     if (attr == "Thickness") s.Thickness = v;
                     else if (attr == "SemiDiameter") s.SemiDiameter = v;
+                    else if (attr == "Conic") s.Conic = v;
                     else s.Radius = v;
 
                     try
@@ -830,6 +1144,7 @@ namespace ZemaxBridge
             {
                 if (attr == "Thickness") s.Thickness = orig;
                 else if (attr == "SemiDiameter") s.SemiDiameter = orig;
+                else if (attr == "Conic") s.Conic = orig;
                 else s.Radius = orig;
             }
 

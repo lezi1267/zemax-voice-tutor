@@ -305,7 +305,10 @@ impl eframe::App for VoiceTutorApp {
         let is_busy = bot_speaking
             || matches!(
                 phase,
-                AssistantPhase::Thinking | AssistantPhase::ToolRunning(_) | AssistantPhase::Recognizing
+                AssistantPhase::Speaking
+                    | AssistantPhase::Thinking
+                    | AssistantPhase::ToolRunning(_)
+                    | AssistantPhase::Recognizing
             );
 
         // ─────────────────────────────────────────────────────────────────────
@@ -570,9 +573,21 @@ impl eframe::App for VoiceTutorApp {
                                 let _ = self.cmd_tx.send(UiCommand::CycleSpeed);
                             }
 
-                            // 7-Bar Acoustic Waveform Visualizer
-                            let (viz_rect, _) =
-                                ui.allocate_exact_size(Vec2::new(36.0, 22.0), Sense::hover());
+                            // 7-Bar Acoustic Waveform Visualizer (click to reset mic & VAD instantly)
+                            let (viz_rect, viz_resp) =
+                                ui.allocate_exact_size(Vec2::new(36.0, 22.0), Sense::click());
+                            if viz_resp.hovered() {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                            if viz_resp
+                                .on_hover_text(format!(
+                                    "麦克风实时电平: {:.4} | VAD 概率: {:.2}\n点击立即重连麦克风并重置语音状态",
+                                    mic_rms, vad_prob
+                                ))
+                                .clicked()
+                            {
+                                let _ = self.cmd_tx.send(UiCommand::ResetMic);
+                            }
                             let viz_painter = ui.painter();
                             let bar_w = 3.2;
                             let gap = 2.4;
